@@ -14,6 +14,7 @@ the v2 skin degrades to legacy in exactly that case.
 """
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -29,6 +30,7 @@ import cc_app_popup
 import cc_app_settings
 from cc_rich import encode_more_senses, encode_source_details
 from cc_rich import encode_pronunciation
+from cc_providers.base import ProviderResult
 
 try:
     import cc_ui_v2 as ccv2
@@ -104,7 +106,8 @@ class TestV2ResultPopup(unittest.TestCase):
 
     @staticmethod
     def _press_button(button):
-        button.update_idletasks()
+        # Deliver native Map events before injecting synchronous pointer input.
+        button.update()
         x = max(1, button.winfo_width() // 2)
         y = max(1, button.winfo_height() // 2)
         button.event_generate("<Enter>", x=x, y=y)
@@ -1480,6 +1483,246 @@ class TestV2ResultPopup(unittest.TestCase):
             app._capture_and_translate(
                 0, 0, 100, 100, image=PartialImage())
             self.assertEqual(os.listdir(temp_dir), [])
+
+
+@unittest.skipUnless(_V2_OK, "cc_ui_v2 renderer (Pillow) unavailable")
+class TestPopupLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.app = tf._make_headless_app()
+        app = self.app
+        app.popup = None
+        app.tray = None
+        app._ss = tr.StreamSession()
+        app._job_id = 1
+        app._anim_job = None
+        app._pending_loading_job = None
+        app._resize_mode = None
+        app._resize_start = None
+        app._cycle_anchor = (120, 120)
+        app._last_input = "Synthetic original text."
+        app._last_origin = "text"
+        app._last_class = "text"
+        app._last_dictionary_local = False
+        app._last_result_ok = None
+        app._last_result_title = ""
+        app._last_result_text = ""
+        self.initial_after_jobs = set(app.root.tk.call("after", "info"))
+        self.created = []
+        self.callback_errors = []
+        for patcher in (
+                mock.patch.object(tr, "log_perf"),
+                mock.patch.object(cc_app_popup, "log_perf"),
+                mock.patch.object(
+                    app.root, "report_callback_exception",
+                    side_effect=lambda kind, value, trace: self.callback_errors.append(value))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        original_make = app._make_popup
+
+        def make(*args, **kwargs):
+            win = original_make(*args, **kwargs)
+            self.created.append(win)
+            return win
+
+        app._make_popup = make
+        self.addCleanup(self._cleanup_windows)
+
+    def _cleanup_windows(self):
+        for job in set(self.app.root.tk.call("after", "info")) - self.initial_after_jobs:
+            self.app.root.after_cancel(job)
+        for win in self.created:
+            if win.winfo_exists():
+                win.destroy()
+        self.app.root.update()
+        self.assertEqual(self.callback_errors, [])
+
+    def _alive(self):
+        return [win for win in self.created if win.winfo_exists()]
+
+    @staticmethod
+    def _close_button(win):
+        return next(widget for widget in win._btn_bar.winfo_children()
+                    if isinstance(widget, tk.Button))
+
+    def _during_layout(self, callback):
+        original_layout = self.app._layout_popup_offscreen
+        queued = False
+
+        def layout(*args):
+            nonlocal queued
+            if not queued:
+                queued = True
+                self.app.root.after(0, callback)
+            return original_layout(*args)
+
+        return mock.patch.object(self.app, "_layout_popup_offscreen", side_effect=layout)
+
+    def test_final_during_first_frame_keeps_one_closable_window(self):
+        app = self.app
+        for v2 in (False, True):
+            for layout in ("dynamic", "centered"):
+                with self.subTest(v2=v2, layout=layout):
+                    app.cfg[tr.CFG.UI_V2] = v2
+                    app.cfg[tr.CFG.POPUP_LAYOUT] = layout
+                    app._ss = tr.StreamSession()
+                    job_id = app._begin_job()
+                    with self._during_layout(
+                            lambda: app._stream_finalize("Complete result.", job_id)):
+                        app._stream_update("First chunk.")
+                    app.root.update()
+                    self.assertEqual(self._alive(), [app.popup])
+                    self.assertEqual(app.popup._text.get("1.0", "end-1c"), "Complete result.")
+                    self._close_button(app.popup).invoke()
+                    app.root.update()
+                    self.assertEqual(self._alive(), [])
+                    self.assertIsNone(app.popup)
+        self.assertEqual(self.callback_errors, [])
+
+    def test_close_during_first_frame_prevents_late_final_reopening(self):
+        app = self.app
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                app.cfg[tr.CFG.UI_V2] = v2
+                app._ss = tr.StreamSession()
+                job_id = app._begin_job()
+                with self._during_layout(app._user_close_popup):
+                    app._stream_update("First chunk.")
+                app.root.update()
+                app._stream_finalize("Late result.", job_id)
+                app.root.update()
+                self.assertEqual(self._alive(), [])
+                self.assertIsNone(app.popup)
+        self.assertEqual(self.callback_errors, [])
+
+    def test_new_request_during_creation_keeps_only_new_result(self):
+        app = self.app
+
+        def new_result():
+            app._show_result(True, "New result.", app._begin_job(), record=False)
+
+        with self._during_layout(new_result):
+            app._show_result(True, "Old result.", 1, record=False)
+        app.root.update()
+        self.assertEqual(self._alive(), [app.popup])
+        self.assertEqual(app.popup._text.get("1.0", "end-1c"), "New result.")
+        self._close_button(app.popup).invoke()
+        self.assertEqual(self._alive(), [])
+        self.assertEqual(self.callback_errors, [])
+
+    def test_unmanaged_window_close_does_not_cancel_current_result(self):
+        app = self.app
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                app.cfg[tr.CFG.UI_V2] = v2
+                old = app._make_popup("Old result.")
+                current = app._make_popup("Current result.")
+                app.popup = current
+                job_id = app._job_id
+                self._close_button(old).invoke()
+                app.root.update()
+                self.assertFalse(old.winfo_exists())
+                self.assertIs(app.popup, current)
+                self.assertEqual(app._job_id, job_id)
+                self._close_button(current).invoke()
+                self.assertEqual(self._alive(), [])
+        self.assertEqual(self.callback_errors, [])
+
+    def test_escape_and_window_manager_close_cancel_current_job(self):
+        app = self.app
+        for event in ("escape", "window_manager"):
+            with self.subTest(event=event):
+                app.popup = app._make_popup("Current result.")
+                job_id = app._job_id
+                if event == "escape":
+                    app.popup.focus_force()
+                    app.root.update()
+                    app.popup.event_generate("<Escape>")
+                else:
+                    app.popup.tk.call(app.popup.protocol("WM_DELETE_WINDOW"))
+                app.root.update()
+                self.assertFalse(app._job_is_current(job_id))
+                self.assertIsNone(app.popup)
+                self.assertEqual(self._alive(), [])
+        self.assertEqual(self.callback_errors, [])
+
+    def test_close_is_processed_after_stream_resize_not_inside_it(self):
+        app = self.app
+        app._stream_update("First chunk.")
+        app.root.after(0, lambda: self._close_button(app.popup).invoke())
+        app._set_popup_text("A longer streamed result.\n" * 20, stream_grow=True)
+        app.root.update()
+        self.assertIsNone(app.popup)
+        self.assertEqual(self._alive(), [])
+        self.assertEqual(self.callback_errors, [])
+
+    def test_immediate_codex_completion_through_real_worker_keeps_one_window(self):
+        app = self.app
+        app.cfg[tr.CFG.UI_V2] = True
+        app._last_provider_route = {}
+        app._record_history = mock.Mock()
+        provider = mock.Mock()
+        app._provider_registry = mock.Mock()
+        app._provider_registry.get.return_value = provider
+
+        def stream(request, on_delta, cancel_event):
+            on_delta("First chunk.")
+            return ProviderResult(ok=True, text="Complete result.")
+
+        provider.stream.side_effect = stream
+        for repeat in range(3):
+            with self.subTest(repeat=repeat):
+                app._ss = tr.StreamSession()
+                job_id = app._begin_job()
+                results = []
+                errors = []
+
+                def worker():
+                    try:
+                        results.append(app._stream_codex(
+                            app._last_input, job_id, app._ss,
+                            {"system_prompt": "Synthetic instructions.",
+                             "input": app._last_input},
+                            tr.ProviderSelection("codex_cli", "auto-fast")))
+                    except Exception as error:
+                        errors.append(error)
+
+                thread = threading.Thread(target=worker, daemon=True)
+
+                def finish_when_ready():
+                    if thread.is_alive():
+                        app.root.after(10, finish_when_ready)
+                    else:
+                        app.root.after(0, app.root.quit)
+
+                app.root.after(0, thread.start)
+                app.root.after(10, finish_when_ready)
+                timeout = app.root.after(5000, app.root.quit)
+                app.root.mainloop()
+                app.root.after_cancel(timeout)
+                thread.join(timeout=1)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(results, [True])
+                self.assertEqual(self._alive(), [app.popup])
+                self.assertEqual(app.popup._text.get("1.0", "end-1c"), "Complete result.")
+                self._close_button(app.popup).invoke()
+                self.assertEqual(self._alive(), [])
+        self.assertEqual(provider.stream.call_count, 3)
+        provider.complete.assert_not_called()
+        self.assertEqual(self.callback_errors, [])
+
+    def test_destroy_failure_is_logged_without_losing_window_reference(self):
+        app = self.app
+        app.popup = app._make_popup("Current result.")
+        win = app.popup
+        with mock.patch.object(win, "destroy", side_effect=tk.TclError("synthetic failure")), \
+                mock.patch.object(cc_app_popup, "log_error") as log:
+            app._user_close_popup(win)
+        self.assertIs(app.popup, win)
+        self.assertTrue(win.winfo_exists())
+        self.assertEqual(log.call_args.args[0], "destroy_popup")
+        app._user_close_popup(win)
+        self.assertEqual(self._alive(), [])
 
 
 if __name__ == "__main__":

@@ -80,6 +80,7 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 - **Smart selection detection**: automatically detects whether text is actually selected, so it won't mistranslate the whole field when nothing is selected in an input box (including cross-process apps like VS Code)
 - **Translation history**: open the history window from the tray — searchable and filterable by type
 - **Popup layout**: classic (screen-centered) or dynamic (follows the mouse), switchable in settings
+- **Closing results**: click ×, press Esc, or close the result from the taskbar to cancel the active translation; late stream callbacks cannot reopen the window.
 - **Themes**: follow system / light / dark
 - **System tray**: left-click runs a configurable action (default settings; also history / screenshot / quick translate); right-click for quick translate / screenshot translate / history / check for updates / pause / quit
 - **Self-update**: the app itself is a `git clone` deployment, so it can check GitHub and update — via a manual "Check for updates" or a nightly auto-update

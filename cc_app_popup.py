@@ -413,7 +413,7 @@ class PopupMixin:
             # all baked to the same height so they share one baseline (no
             # floating-high pushpin). Airy, even spacing — the concept's cluster.
             close_btn = self._v2_ghost_button(
-                bar, self._user_close_popup, icon="close", danger=True)
+                bar, lambda: self._user_close_popup(win), icon="close", danger=True)
             close_btn.pack(side="right", padx=(0, 2))
 
             pin_btn = self._v2_ghost_button(
@@ -429,7 +429,7 @@ class PopupMixin:
             win._copy_btn = copy_btn
             win._copy_set = getattr(copy_btn, "_chip_set", None)
         else:
-            close_btn = _mk_btn("✕", self._user_close_popup, danger=True)
+            close_btn = _mk_btn("✕", lambda: self._user_close_popup(win), danger=True)
             close_btn.pack(side="right")
 
             # Pushpin toggle: keep this result above other windows only when the
@@ -588,7 +588,8 @@ class PopupMixin:
         win.bind("<ButtonPress-1>", self._popup_press)
         win.bind("<B1-Motion>", self._popup_drag)
         win.bind("<ButtonRelease-1>", self._popup_release)
-        win.bind("<Escape>", lambda e: self._user_close_popup())
+        win.bind("<Escape>", lambda e: self._user_close_popup(win))
+        win.protocol("WM_DELETE_WINDOW", lambda: self._user_close_popup(win))
 
     def _make_popup(self, message, anchor=None, is_error=False, title=None,
                     highlight=False, reveal=True):
@@ -664,8 +665,8 @@ class PopupMixin:
         # stale composite → visible "small window first, then large" jump.
         #
         # Fix: keep the window WITHDRAWN for the entire measurement phase.
-        # _size_popup drives the text widget through a full update() cycle,
-        # which works on unmapped windows.  Once we know (w, h) we follow
+        # _size_popup maps and measures the text off-screen. Once we know
+        # (w, h) we follow
         # _reveal_rounded_window exactly:
         #   1. geometry(w×h off-screen) + deiconify  → DWM first sees window
         #      at the CORRECT size (no stale small thumbnail)
@@ -686,17 +687,11 @@ class PopupMixin:
 
         # Step 1: deiconify at the correct final size, still off-screen.
         # DWM now has a composite at (w, h) — no default-size artefact.
-        # Use win.update() (not just update_idletasks) so the canvas
-        # <Configure> event fires and cv.winfo_width()/height() settle to
-        # their real values before _round_redraw() tries to paint.
-        # update_idletasks() only flushes idle tasks; the Configure event
-        # that sizes the canvas travels through the normal event queue and
-        # can be missed, leaving cv.winfo_width() == 1 so _round_redraw()
-        # returns early — the window then reaches the screen as an
-        # unpainted white rectangle.
+        # Flush layout/painting only. A full update() can dispatch a final
+        # result or close before the caller has assigned this window to popup.
         win.geometry(f"{w}x{h}+-4000+-4000")
         win.deiconify()
-        win.update()
+        win.update_idletasks()
         win._round_redraw()
 
         if not reveal:
@@ -776,7 +771,6 @@ class PopupMixin:
             win.geometry(f"{req_w}x1000+-4000+-4000")
             win.deiconify()
         text.update_idletasks()
-        text.update()
         try:
             true_lines = int(text.count("1.0", "end", "displaylines")[0])
         except Exception:
@@ -793,7 +787,7 @@ class PopupMixin:
             win._scroll_body.bind("<MouseWheel>", self._on_mousewheel)
         else:
             win._scroll.pack_forget()
-        text.update()
+        text.update_idletasks()
 
         w = text.winfo_reqwidth() + (shell_pad * 2)
         if true_lines > max_lines:
@@ -865,7 +859,7 @@ class PopupMixin:
 
         # Preserve the reader's scroll position across the delete+reinsert in
         # _fill_text. That rebuild snaps the view to the top; the forced
-        # update() calls below (used to measure the line count) would then PAINT
+        # layout flushes below (used to measure the line count) would then PAINT
         # the top for a frame before _set_popup_text restored the position,
         # flashing the whole popup on every ~50ms stream frame once the user had
         # scrolled ("闪来闪去"). Capturing the top line BEFORE the refill and
@@ -887,7 +881,6 @@ class PopupMixin:
                 pass
         text.config(width=cols, height=1)
         text.update_idletasks()
-        text.update()
         try:
             true_lines = int(text.count("1.0", "end", "displaylines")[0])
         except Exception:
@@ -952,7 +945,7 @@ class PopupMixin:
                 text.yview(prev_top)
             except Exception:
                 pass
-        text.update()
+        text.update_idletasks()
 
         w = text.winfo_reqwidth() + (shell_pad * 2)
         if true_lines > max_lines_by_height:
@@ -2586,7 +2579,7 @@ class PopupMixin:
             self.popup = None
         log_perf("loading_dismissed", {"has_stream_data": bool(self._ss.accum)})
 
-    def _user_close_popup(self):
+    def _user_close_popup(self, win=None):
         """User explicitly closed the result/error window (✕ or Esc).
 
         Closing must also invalidate the in-flight request. Otherwise a
@@ -2595,6 +2588,14 @@ class PopupMixin:
         re-creates the very window the user just dismissed. Bumping the job id
         makes every outstanding stream callback go stale (see _job_is_current),
         so nothing repaints after the user closes the popup."""
+        if win is not None and win is not self.popup:
+            # A stale window's close must never cancel or destroy a newer result.
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError as exc:
+                log_error("close_popup", exc)
+            return
         self._begin_job()
         self._cancel_stream_flush()
         self._destroy_popup()
@@ -2624,8 +2625,9 @@ class PopupMixin:
         if self.popup:
             try:
                 self.popup.destroy()
-            except Exception:
-                pass
+            except tk.TclError as exc:
+                log_error("destroy_popup", exc)
+                return
             self.popup = None
 
     def _reveal_rounded_window(self, win, w, h, x, y):
