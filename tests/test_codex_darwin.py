@@ -178,6 +178,16 @@ class TestDarwinCodexProvider(unittest.TestCase):
         self.popen.assert_not_called()
         self.export.assert_not_called()
 
+    def expire_after_turn_start(self, provider):
+        self.block_method = "turn/start"
+
+        def responses(proc, request):
+            if request["method"] == "turn/start":
+                provider._transport.operation.deadline = time.monotonic() - 1
+            return reply_messages(request, proc.cwd)
+
+        self.responses = responses
+
     def start(self, function):
         result, errors = [], []
         def run():
@@ -543,8 +553,8 @@ class TestDarwinCodexProvider(unittest.TestCase):
         cancel.set()
         self.assert_failure(provider.complete(image, cancel), "cancelled")
         self.assert_no_activity()
-        self.block_method = "turn/start"
-        self.assert_failure(provider.complete(replace(image, timeout_seconds=0.05)), "timeout", True)
+        self.expire_after_turn_start(provider)
+        self.assert_failure(provider.complete(image), "timeout", True)
         provider.shutdown(require_cleanup=True)
         self.assert_failure(provider.complete(image), "appserver_shutdown")
         self.assertEqual(len(self.processes), 1)
@@ -2076,9 +2086,10 @@ class TestDarwinCodexProvider(unittest.TestCase):
         self.assertTrue(provider.complete(self.request()).ok)
 
     def test_timeout_cleans_an_already_submitted_turn(self):
-        self.block_method = "turn/start"
+        provider = self.provider()
+        self.expire_after_turn_start(provider)
         started = time.monotonic()
-        self.assert_failure(self.provider().complete(self.request(timeout_seconds=0.05)), "timeout", True)
+        self.assert_failure(provider.complete(self.request()), "timeout", True)
         self.assertLess(time.monotonic() - started, 0.8)
         self.assertEqual(self.processes[0].close_count, 1)
 

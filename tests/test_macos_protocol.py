@@ -69,7 +69,8 @@ class PipeHelper:
 
     def hello(self):
         self.send(message("hello", "hello"))
-        return self.receive()
+        # Cold interpreter startup is separate from the per-event timeout.
+        return self.receive(timeout=30)
 
     def finish(self):
         self.process.stdin.close()
