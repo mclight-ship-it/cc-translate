@@ -46,6 +46,13 @@ except Exception:
 
 
 class ResultActionsMixin:
+    def _add_result_controls(self, win, ok):
+        self._maybe_add_explain_button(win)
+        if ok:
+            self._maybe_add_as_text_button(win)
+            self._maybe_add_ai_dictionary_button(win)
+            self._maybe_add_result_actions_button(win)
+
     def _set_result_actions_busy(self, win, busy):
         """Update both legacy text buttons and v2 image-backed action chips."""
         btn = getattr(win, "_actions_btn", None) if win else None
@@ -135,7 +142,8 @@ class ResultActionsMixin:
         if not src:
             return
         self._show_loading(
-            src, origin=self._last_origin, use_cache=False, force_ai=True)
+            src, origin=self._last_origin, use_cache=False, force_ai=True,
+            **self._partial_metadata())
 
     def _start_ai_dictionary_supplement(
             self, src, job_id, cached_result=None, base_result=None):
@@ -277,7 +285,8 @@ class ResultActionsMixin:
         else:
             combined = base
         self._set_popup_text(combined, resize=True, append=True)
-        self._remember_result(True, self._result_title(True), combined)
+        # A recalled window no longer owns a pending supplement request.
+        self._remember_result(True, self._result_title(True), combined if supplement else base)
 
     def _translate_as_text(self):
         """Re-translate the current input as plain text, overriding the code
@@ -286,7 +295,8 @@ class ResultActionsMixin:
         src = self._last_input
         if not src:
             return
-        self._show_loading(src, origin=self._last_origin, force_class="text")
+        self._show_loading(src, origin=self._last_origin, force_class="text",
+                           **self._partial_metadata())
 
     def _maybe_add_result_actions_button(self, win):
         """Add a compact post-result actions menu for successful translations.
@@ -606,8 +616,11 @@ class ResultActionsMixin:
         if not result:
             return
         if self._last_input:
+            source_label = i18n.partial_label(
+                i18n.get("result.source_label"), self._last_input,
+                getattr(self, "_original_length", None))
             content = (
-                f"{i18n.get('result.source_label')}:\n{self._last_input}\n\n"
+                f"{source_label}:\n{self._last_input}\n\n"
                 f"{i18n.get('result.output_label')}:\n{result}"
             )
         else:

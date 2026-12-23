@@ -102,7 +102,7 @@ class HistoryRepository:
             return self._read()
 
     def add(self, input_text, output_text, is_dict, limit, is_code=False, kind=None, sig=None,
-            *, preserve_null_input=False):
+            *, preserve_null_input=False, original_length=None):
         if kind not in ("text", "dict", "code", "ocr"):
             if is_code:
                 kind = "code"
@@ -122,6 +122,8 @@ class HistoryRepository:
                 "kind": kind,
                 "sig": sig or "",
             })
+            if original_length is not None and original_length > len(input_text or ""):
+                entries[0]["original_length"] = original_length
             del entries[max(1, int(limit)):]
             writer = atomic_write_json if self._writer is None else self._writer
             writer(self.path, entries)

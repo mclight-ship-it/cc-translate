@@ -2118,6 +2118,10 @@ class SettingsMixin:
         def apply_settings():
             nonlocal restore_defaults_pending
             try:
+                max_chars = int(max_var.get())
+                if not 500 <= max_chars <= 20000:
+                    status.config(text=i18n.get("length.invalid"), fg=t["status_err"])
+                    return
                 prev_warm_key = self._warm_key()
                 previous_provider = self.cfg.get(
                     CFG.MODEL_PROVIDER, DEFAULT_CONFIG[CFG.MODEL_PROVIDER])
@@ -2141,7 +2145,7 @@ class SettingsMixin:
                     tray_click_var.get()]
                 self.cfg[CFG.DOUBLE_PRESS_WINDOW] = float(gap_var.get())
                 self.cfg[CFG.FONT_SIZE] = int(font_var.get())
-                self.cfg[CFG.MAX_CHARS] = int(max_var.get())
+                self.cfg[CFG.MAX_CHARS] = max_chars
                 self.cfg[CFG.HISTORY_LIMIT] = int(hist_limit_var.get())
                 self.cfg[CFG.HISTORY_ENABLED] = bool(history_sw.get())
                 self.cfg[CFG.AUTO_UPDATE_ENABLED] = bool(auto_update_sw.get())

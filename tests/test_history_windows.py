@@ -108,14 +108,27 @@ class TestWindowsHistoryRepository(StorageTestCase):
         self.assertEqual(logger.call_args.args[0], "load_history")
         self.assertEqual(type(logger.call_args.args[1]), type(self.reference_log.call_args.args[1]))
 
-    def test_legacy_corrupt_read_then_add_policy_is_windows_only(self):
-        self.history.write_bytes(b"{broken")
-        self.reference_path.write_bytes(b"{broken")
-        self.reference["add_history"]("new", "out", False, 3)
-        tr.add_history("new", "out", False, 3)
-        self.assertEqual(self.history.read_bytes(), self.reference_path.read_bytes())
-        self.assertIn("[load_history] JSONDecodeError:", self.log.read_text(encoding="utf-8"))
-        self.assertEqual(self.reference_log.call_args.args[0], "load_history")
+    def test_failed_read_never_replaces_history_with_the_new_entry(self):
+        for payload in (b"{broken", b"\xff", b"null", b"{}", b"[1]",
+                        b'[{"input":23,"output":"old"}]'):
+            with self.subTest(payload=payload):
+                self.history.write_bytes(payload)
+                with mock.patch.object(tr, "_atomic_write_json") as writer, \
+                        mock.patch.object(tr, "log_error") as log:
+                    self.assertFalse(tr.add_history("new", "out", False, 3))
+                writer.assert_not_called()
+                self.assertEqual(log.call_args.args[0], "load_history")
+                self.assertEqual(self.history.read_bytes(), payload)
+                self.assert_no_temps()
+
+    def test_transient_read_error_skips_only_the_failed_append(self):
+        self.seed(self.history, [{"input": "2"}, {"input": "1"}])
+        original = self.history.read_bytes()
+        with mock.patch.object(tr, "_read_history", side_effect=OSError("busy")):
+            self.assertFalse(tr.add_history("3", "three", False, 100))
+        self.assertEqual(self.history.read_bytes(), original)
+        self.assertTrue(tr.add_history("4", "four", False, 100))
+        self.assertEqual([r["input"] for r in tr.load_history()], ["4", "2", "1"])
 
     def test_writer_error_still_logs_only_add_and_keeps_previous_file(self):
         self.seed(self.history, [])
@@ -132,7 +145,7 @@ class TestWindowsHistoryRepository(StorageTestCase):
 
     def test_public_load_injection_remains_used_by_append_and_cache(self):
         entries = [{"input": "legacy", "output": "cached", "kind": "text", "sig": ""}]
-        with mock.patch.object(tr, "load_history", side_effect=lambda: [dict(e) for e in entries]) as loader:
+        with mock.patch.object(tr, "load_history", side_effect=lambda **kw: [dict(e) for e in entries]) as loader:
             self.assertEqual(tr.find_cached_translation("legacy", "text", None), "cached")
             tr.add_history("new", "out", False, 10)
         self.assertEqual(loader.call_count, 2)
@@ -152,12 +165,12 @@ class TestWindowsHistoryRepository(StorageTestCase):
             self.assertEqual(tr.find_cached_translation(text, kind, sig),
                              self.reference["find_cached_translation"](text, kind, sig))
 
-    def test_invalid_cache_entry_error_is_not_swallowed(self):
+    def test_invalid_cache_entry_is_reported_and_cannot_break_translation(self):
         self.seed(self.history, [{"input": 1, "kind": "text"}])
-        self.seed(self.reference_path, [{"input": 1, "kind": "text"}])
-        for operation in (tr.find_cached_translation, self.reference["find_cached_translation"]):
-            with self.assertRaises(AttributeError):
-                operation("word", "text", "")
+        with mock.patch.object(tr, "log_error") as log:
+            self.assertIsNone(tr.find_cached_translation("word", "text", ""))
+        self.assertEqual(log.call_args.args[0], "load_history")
+        self.assertIsInstance(log.call_args.args[1], history.HistoryFormatError)
 
     def test_ocr_cache_rejection_preserves_no_read_short_circuit(self):
         with mock.patch.object(tr, "load_history", side_effect=AssertionError("must not read")):
@@ -214,6 +227,8 @@ class TestWindowsHistoryRepository(StorageTestCase):
     def test_clear_still_logs_and_preserves_on_remove_failure(self):
         self.seed(self.history, [])
         with mock.patch.object(history.os, "remove", side_effect=PermissionError("synthetic")):
-            tr.clear_history()
+            self.assertFalse(tr.clear_history())
         self.assertTrue(self.history.exists())
         self.assertIn("[clear_history] PermissionError: synthetic", self.log.read_text(encoding="utf-8"))
+        self.assertTrue(tr.clear_history())
+        self.assertTrue(tr.clear_history())

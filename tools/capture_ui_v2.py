@@ -141,7 +141,7 @@ def default_output_dir():
     return Path(tempfile.gettempdir()) / "cc-translate-ui-v2" / stamp
 
 
-def synthetic_history():
+def synthetic_history(*, strict=False):
     return [
         {
             "ts": "2000-01-03 09:30",

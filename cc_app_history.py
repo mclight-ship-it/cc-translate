@@ -24,7 +24,7 @@ depends on it — exactly where it was.
 """
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 import i18n
 
@@ -714,7 +714,9 @@ class HistoryMixin:
         detail.delete("1.0", "end")
         # Source stays literal (it may be code the user selected); the result is
         # rendered with the rich markdown-lite tags.
-        detail.insert("end", f"{i18n.get('result.source_label')}\n", "detail_head")
+        source_label = i18n.partial_label(
+            i18n.get("result.source_label"), entry.get("input"), entry.get("original_length"))
+        detail.insert("end", source_label + "\n", "detail_head")
         detail.insert("end", (entry.get("input", "") or "") + "\n\n")
         detail.insert("end", f"{i18n.get('result.output_label')}\n", "detail_head")
         for chunk, tag in iter_rich_segments(entry.get("output", "") or "",
@@ -730,7 +732,7 @@ class HistoryMixin:
                                    search_icon, search_var, filter_var,
                                    v2=False, scale=1.0):
         import translator as _tr
-        state = {"all": list(entries), "shown": []}
+        state = {"all": list(entries or ()), "shown": []}
         kind_by_label = {v: k for k, v in _tr.get_history_filter_labels().items()}
         icon_visible = {"on": True}
         default_border = theme["popup_border"]
@@ -823,7 +825,8 @@ class HistoryMixin:
             if entry is None:
                 detail.config(state="normal")
                 detail.delete("1.0", "end")
-                detail.insert("1.0", i18n.get("history.no_match"))
+                detail.insert("1.0", i18n.get(
+                    "history.load_failed" if entries is None else "history.no_match"))
                 detail.config(state="disabled")
                 return
             self._render_history_detail(detail, entry)
@@ -846,7 +849,15 @@ class HistoryMixin:
             show_detail()
 
         def do_clear():
-            _tr.clear_history()
+            if not state["all"]:
+                return
+            if not messagebox.askokcancel(
+                    i18n.get("history.clear"), i18n.get("history.clear_confirm"),
+                    parent=win, default=messagebox.CANCEL, icon=messagebox.WARNING):
+                return
+            if not _tr.clear_history():
+                set_status(i18n.get("history.clear_failed"), theme["status_err"])
+                return
             state["all"].clear()
             refresh_list()
             set_status(i18n.get("history.cleared"), theme["status_ok"])
@@ -866,8 +877,10 @@ class HistoryMixin:
                 return
             source = (entry.get("input") or "").strip()
             output = (entry.get("output") or "").strip()
+            source_label = i18n.partial_label(
+                i18n.get("result.source_label"), source, entry.get("original_length"))
             payload = output if not source else (
-                f"{i18n.get('result.source_label')}:\n{source}\n\n"
+                f"{source_label}:\n{source}\n\n"
                 f"{i18n.get('result.output_label')}:\n{output}"
             )
             if self._copy_text_content(payload):
@@ -885,7 +898,8 @@ class HistoryMixin:
                 return
             origin = "ocr" if _tr.history_entry_kind(entry) == "ocr" else "text"
             win.destroy()
-            self._show_loading(src, origin=origin, use_cache=False)
+            self._show_loading(src, origin=origin, use_cache=False,
+                               original_length=entry.get("original_length"))
 
         min_w = ccv2.scaled(58, scale) if (v2 and ccv2 is not None) else 0
 
@@ -1027,7 +1041,10 @@ class HistoryMixin:
             card, win, bg=bg, border=border, accent=accent, hint=hint,
             font=FONT, v2=v2on, scale=scale)
 
-        entries = _tr.load_history()
+        try:
+            entries = _tr.load_history(strict=True)
+        except _tr.HistoryReadError:
+            entries = None
         (bottom, hlist, detail, search_wrap, search, search_icon,
          search_var, filter_var) = self._build_history_views(
             card, width=w, bg=bg, border=border, theme=t, font=FONT,

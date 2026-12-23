@@ -27,6 +27,7 @@ TRANSLATIONS = {
 
         # Result popup
         "result.title": "译文",
+        "result.partial": "{label} · 仅前 {used}/{total} 字",
         "result.copy": "复制",
         "result.copied": "已复制",
         "result.copy_failed": "复制失败",
@@ -158,6 +159,11 @@ TRANSLATIONS = {
         "quick_input.input_label": "输入要翻译的文本",
         "quick_input.translate": "翻译",
         "quick_input.empty": "请先输入要翻译的内容",
+        "length.title": "原文超出翻译上限",
+        "length.review": "共 {total} 字，上限 {limit} 字。请编辑原文，或选择只翻译前 {limit} 字。",
+        "length.ready": "共 {total} 字，上限 {limit} 字。可以翻译全部内容。",
+        "length.prefix": "只翻译前 {limit} 字",
+        "length.invalid": "请在设置中将最大字符数设为 500 到 20000。",
 
         # About dialog
         "about.title": "关于",
@@ -370,6 +376,10 @@ TRANSLATIONS = {
         "history.matches_zero": "0 条匹配",
         "history.matches_count": "{shown} / {total} 条",
         "history.cleared": "历史已清空",
+        "history.load_failed": "无法读取历史记录。原文件已保留，请检查文件或权限后重新打开。",
+        "history.save_failed": "本次翻译未保存。请检查历史文件和写入权限。",
+        "history.clear_confirm": "将删除全部历史记录（包括筛选范围外的记录）。是否继续？",
+        "history.clear_failed": "清空失败，记录已保留",
         "history.copied_result": "已复制结果",
         "history.copy_failed": "复制失败",
         "history.copied_bilingual": "已复制双语",
@@ -435,6 +445,7 @@ TRANSLATIONS = {
 
         # Result popup
         "result.title": "Translation",
+        "result.partial": "{label} · First {used}/{total} characters",
         "result.copy": "Copy",
         "result.copied": "Copied",
         "result.copy_failed": "Copy Failed",
@@ -580,6 +591,11 @@ TRANSLATIONS = {
         "quick_input.input_label": "Text to translate",
         "quick_input.translate": "Translate",
         "quick_input.empty": "Please enter text to translate.",
+        "length.title": "Text exceeds the translation limit",
+        "length.review": "{total} characters (limit: {limit}). Edit the text or translate only the first {limit} characters.",
+        "length.ready": "{total} characters (limit: {limit}). The full text can be translated.",
+        "length.prefix": "Translate first {limit} characters only",
+        "length.invalid": "Set Max Chars to a value between 500 and 20000 in Settings.",
         "uninstall.title": "Uninstall CC Translate",
         "uninstall.body": "This removes the program folder and its shortcuts (startup, Start Menu).\n\nShared tools such as Python, Node.js, Claude CLI, and Codex CLI are not removed.\n\nThis cannot be undone.",
         "uninstall.keep_data": "Keep my settings and history",
@@ -780,6 +796,10 @@ TRANSLATIONS = {
         "history.matches_zero": "0 matches",
         "history.matches_count": "{shown} / {total}",
         "history.cleared": "History cleared",
+        "history.load_failed": "Cannot read history. The original file was kept. Check the file or permissions, then reopen History.",
+        "history.save_failed": "Translation not saved. Check the history file and write permissions.",
+        "history.clear_confirm": "Delete all history, including records outside the current filter?",
+        "history.clear_failed": "Could not clear history. Records kept.",
         "history.copied_result": "Result copied",
         "history.copy_failed": "Copy failed",
         "history.copied_bilingual": "Bilingual copied",
@@ -866,6 +886,13 @@ def get(key: str, default: Optional[str] = None) -> str:
     
     # If still not found, use default or key itself
     return default if default is not None else key
+
+
+def partial_label(label: str, source: Optional[str], total: Optional[int]) -> str:
+    used = len(source or "")
+    if type(total) is int and total > used:
+        return get("result.partial").format(label=label, used=used, total=total)
+    return label
 
 
 def detect_system_language() -> str:

@@ -57,7 +57,7 @@ from cc_classify import (
     CODE_RATIO_PURE, CODE_RATIO_MIXED, classify_selection, code_ratio,
     _looks_like_code_line, _block_code_line_indexes, _assignment_looks_like_code,
 )
-from cc_dictionary import LocalDictionary
+from cc_dictionary import DictionaryResult, LocalDictionary
 from cc_dictionary_artifact import DictionaryArtifactManager
 from cc_dictionary_cache import DictionaryAiCache
 from cc_dictionary_format import FORMATTER_VERSION, format_dictionary_result
@@ -164,6 +164,18 @@ POPUP_SHELL_PAD = 1  # legacy 1px border inset; popups now use the rounded colou
 TRIGGER_SETTLE_MS = 120
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
+
+
+@dataclass(frozen=True)
+class ResultContext:
+    """Provenance of the displayed result, independent of the latest request."""
+
+    source: Optional[str]
+    origin: str
+    content_class: str
+    dictionary: Optional[DictionaryResult]
+    primary_text: Optional[str]
+    original_length: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -368,35 +380,45 @@ CODEX_STREAM_RETRY_ERRORS = frozenset({
 _HISTORY_LOCK = threading.RLock()
 
 
+class HistoryReadError(Exception):
+    """A failed read must never supply an empty list to a writer."""
+
+
 def _history_repository(reader=None, writer=None):
-    path = HISTORY_PATH
-    if reader is None:
-        reader = lambda: _read_history(path, strict=False)
-    return HistoryRepository(path, lock=_HISTORY_LOCK, reader=reader, writer=writer)
+    return HistoryRepository(HISTORY_PATH, lock=_HISTORY_LOCK,
+                             reader=reader, writer=writer)
 
 
-def load_history() -> List[Dict[str, Any]]:
+def load_history(*, strict=False) -> List[Dict[str, Any]]:
     try:
-        return _history_repository().load()
-    except FileNotFoundError:
-        return []
-    except Exception as e:
+        path = HISTORY_PATH
+        return _history_repository(
+            reader=lambda: _read_history(path, strict=strict)).load()
+    except (OSError, ValueError, RecursionError) as e:
         log_error("load_history", e)
+        if strict:
+            raise HistoryReadError from e
         return []
 
 
-def _write_history(path, entries):
-    try:
-        _atomic_write_json(path, entries)
-    except Exception as e:
-        log_error("add_history", e)
+def _checked_history():
+    return load_history(strict=True)
 
 
 def add_history(input_text: str, output_text: str, is_dict: bool, limit: int,
                 is_code: bool = False, kind: Optional[str] = None,
-                sig: Optional[str] = None) -> None:
-    _history_repository(reader=load_history, writer=_write_history).add(
-        input_text, output_text, is_dict, limit, is_code=is_code, kind=kind, sig=sig)
+                sig: Optional[str] = None, *, original_length=None) -> bool:
+    limit = int(limit)
+    try:
+        _history_repository(reader=_checked_history, writer=_atomic_write_json).add(
+            input_text, output_text, is_dict, limit, is_code=is_code, kind=kind,
+            sig=sig, original_length=original_length)
+    except HistoryReadError:
+        return False
+    except (OSError, ValueError, TypeError, RuntimeError) as e:
+        log_error("add_history", e)
+        return False
+    return True
 
 
 def find_cached_translation(text: str, kind: str, sig: str):
@@ -408,18 +430,19 @@ def find_cached_translation(text: str, kind: str, sig: str):
     to the current direction/model/summary/language. Lets the app skip a
     re-translation of something the user already translated.
     """
-    return _history_repository(reader=load_history).find_cached(text, kind, sig)
-
-
-def clear_history() -> None:
     try:
-        with _HISTORY_LOCK:
-            if os.path.exists(HISTORY_PATH):
-                _history_repository().clear()
-    except Exception as e:
-        # One-shot user action ("clear history"): if it fails the user gets no
-        # visible feedback, so leave a trace instead of swallowing silently.
+        return _history_repository(reader=_checked_history).find_cached(text, kind, sig)
+    except HistoryReadError:
+        return None
+
+
+def clear_history() -> bool:
+    try:
+        _history_repository().clear()
+    except OSError as e:
         log_error("clear_history", e)
+        return False
+    return True
 
 
 def history_entry_tag(entry):
@@ -530,6 +553,10 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         self._last_result_ok = None
         self._last_result_title = ""
         self._last_result_text = ""
+        self._last_result_context = None
+        self._original_length = None
+        self._length_review_win = None
+        self._history_save_failed = False
         self._last_provider_route = {}
         self._trigger_queue = queue.Queue()
         self._ocr_queue = queue.Queue()   # Win+Shift+C requests → main thread
@@ -576,16 +603,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         )
 
         self.root = tk.Tk()
-        # Give every window a real identity so the Windows taskbar / Alt-Tab
-        # preview shows "CC Translate" and the app icon instead of Tk's default
-        # "tk" title and feather icon. iconbitmap(default=...) also becomes the
-        # fallback icon for every Toplevel created afterwards.
-        self.root.title(APP_NAME)
-        try:
-            if os.path.exists(ICON_PATH):
-                self.root.iconbitmap(default=ICON_PATH)
-        except Exception as e:
-            log_error("root_iconbitmap", e)
+        self._apply_taskbar_identity(self.root)
         self.root.withdraw()
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
 
@@ -820,7 +838,15 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         translator.pyw — ``add_history`` stays in this module because it belongs
         to the history-IO family (HISTORY_PATH / load_history / _atomic_write_json
         / _HISTORY_LOCK)."""
-        return add_history(*args, **kwargs)
+        saved = add_history(*args, **kwargs)
+        tray = getattr(self, "tray", None)
+        if not saved and tray and not getattr(self, "_history_save_failed", False):
+            try:
+                tray.notify(i18n.get("history.save_failed"), APP_NAME)
+            except (OSError, NotImplementedError) as exc:
+                log_error("history_notification", exc)
+        self._history_save_failed = not saved
+        return saved
 
     def _is_busy(self):
         """True when yanking the app out for a restart would disrupt the user:
@@ -831,6 +857,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         for w in (getattr(self, "settings_win", None),
                   getattr(self, "history_win", None),
                   getattr(self, "diagnostics_win", None),
+                  getattr(self, "_length_review_win", None),
                   getattr(self, "quick_input_win", None)):
             try:
                 if w is not None and tk.Toplevel.winfo_exists(w):
@@ -1232,7 +1259,6 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         if not text:
             self._open_quick_input()
             return
-        text = text[: self.cfg[CFG.MAX_CHARS]]
         self._show_loading(text)
 
     def _restore_clipboard(self, saved_text, expected_sequence, selected_text):
@@ -1280,7 +1306,15 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._ss.flush_job = None
 
     def _show_loading(self, text, origin="text", force_class=None, use_cache=True,
-                      force_ai=False):
+                      force_ai=False, original_length=None):
+        if len(text) > self._text_limit():
+            if origin == "ocr":
+                self._destroy_popup()
+            self._review_long_text(
+                text, lambda accepted, total: self._show_loading(
+                    accepted, origin=origin, force_class=force_class, use_cache=False,
+                    force_ai=force_ai, original_length=total))
+            return
         self._destroy_popup()
         # Capture the cursor ONCE, at the moment translation is triggered, so the
         # whole cycle (loading hint + result window) anchors to where the user was
@@ -1297,6 +1331,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._cycle_anchor = None
         self._last_input = text
         self._last_origin = origin
+        self._original_length = original_length
         # force_class lets a user override the heuristic — e.g. the code-explain
         # popup's "作为文字翻译" button re-runs a misclassified selection as text.
         self._last_class = force_class or classify_selection(text)
@@ -1480,6 +1515,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             summarize=summarize, task=task)
         return MappingProxyType({
             **snapshot.history_metadata,
+            **self._partial_metadata(),
             "provider": selection.provider_id,
             "model": selection.model,
             "direction": snapshot.direction,
@@ -1516,7 +1552,11 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
     def _retry(self):
         if self._last_input:
             self._show_loading(self._last_input, origin=self._last_origin,
-                               use_cache=False)
+                               use_cache=False, **self._partial_metadata())
+
+    def _partial_metadata(self):
+        total = getattr(self, "_original_length", None)
+        return {"original_length": total} if total else {}
 
     def _should_summarize(self, text):
         """True if the long-text summary feature should apply to this selection:
@@ -1562,14 +1602,17 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
     def _result_title(self, ok=True):
         """Title for the result popup, reflecting the active mode."""
         if not ok:
-            return i18n.get("error.title")
-        if self._last_origin == "ocr":
-            return i18n.get("tray.screenshot")
-        if self._last_class == "code":
-            return i18n.get("result.title_code")
-        if self._last_input and is_single_word(self._last_input):
-            return i18n.get("result.title_dict")
-        return i18n.get("result.title")
+            label = i18n.get("error.title")
+        elif self._last_origin == "ocr":
+            label = i18n.get("tray.screenshot")
+        elif self._last_class == "code":
+            label = i18n.get("result.title_code")
+        elif self._last_input and is_single_word(self._last_input):
+            label = i18n.get("result.title_dict")
+        else:
+            label = i18n.get("result.title")
+        return i18n.partial_label(label, self._last_input,
+                                  getattr(self, "_original_length", None))
 
     def _history_kind(self):
         # Higher-priority routes must not read lower-priority UI state.
@@ -1609,6 +1652,13 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             provider_id, model, direction, summary_enabled, language, prompt_revision)
 
     def _remember_result(self, ok, title, text):
+        self._last_result_context = ResultContext(
+            source=getattr(self, "_last_input", None),
+            origin=getattr(self, "_last_origin", "text"),
+            content_class=getattr(self, "_last_class", "text"),
+            dictionary=getattr(self, "_last_local_dictionary_result", None),
+            primary_text=getattr(getattr(self, "popup", None), "_primary_result", None),
+            original_length=getattr(self, "_original_length", None))
         self._last_result_ok = bool(ok)
         self._last_result_title = title or ""
         self._last_result_text = (text or "").strip()
@@ -2095,10 +2145,11 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             return
         if not (meta["input"] or meta["origin"] == "ocr"):
             return
-        add_history(meta["input"] or "", final, is_dict,
-                    self.cfg.get(CFG.HISTORY_LIMIT, 100),
-                    is_code=meta["is_code"], kind=meta["kind"],
-                    sig=meta.get("sig", ""))
+        partial = {"original_length": meta["original_length"]} if "original_length" in meta else {}
+        self._add_history(meta["input"] or "", final, is_dict,
+                          self.cfg.get(CFG.HISTORY_LIMIT, 100),
+                          is_code=meta["is_code"], kind=meta["kind"],
+                          sig=meta.get("sig", ""), **partial)
 
     def _stream_claude(self, text: str, job_id: int, ss, meta: Dict[str, Any]) -> bool:
         """Stream a long translation via stream-json, updating the popup as
@@ -2297,11 +2348,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                 # Final frame keeps stable stream geometry (no shrink/reposition jump).
                 if getattr(self.popup._text, "_rich", False):
                     self.popup._text._rich_highlight = True
+                self._add_result_controls(self.popup, True)
                 self._set_popup_text(final, stream_grow=True, stream_final=True)
-                self._maybe_add_explain_button(self.popup)
-                self._maybe_add_as_text_button(self.popup)
-                self._maybe_add_ai_dictionary_button(self.popup)
-                self._maybe_add_result_actions_button(self.popup)
                 self._remember_result(True, self._result_title(True), final)
                 return
 
@@ -2310,13 +2358,11 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._destroy_popup()
             self.popup = self._make_popup(final, anchor=anchor,
                                           title=self._result_title(),
-                                          highlight=True)
+                                          highlight=True, result_actions=True,
+                                          reveal=False)
             self._ss.popup_ready = True
             self._set_popup_text(final, stream_grow=True, stream_final=True)
-            self._maybe_add_explain_button(self.popup)
-            self._maybe_add_as_text_button(self.popup)
-            self._maybe_add_ai_dictionary_button(self.popup)
-            self._maybe_add_result_actions_button(self.popup)
+            self._bring_to_front(self.popup)
             self._remember_result(True, self._result_title(True), final)
             log_perf("stream_finalize_popup_created", {"chars": len(final)})
         except Exception as e:
@@ -2422,24 +2468,19 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         self._destroy_popup()
         self._remember_result(ok, title, result)
         self.popup = self._make_popup(result, anchor=anchor, is_error=not ok,
-                                      title=title, highlight=ok)
-        self._maybe_add_explain_button(self.popup)
-        if ok:
-            self._maybe_add_as_text_button(self.popup)
-            self._maybe_add_ai_dictionary_button(self.popup)
-            self._maybe_add_result_actions_button(self.popup)
+                                      title=title, highlight=ok, result_actions=True)
         if record and ok and history_meta is not None:
             self._record_history(
                 job_id, history_meta, result,
                 is_dict=is_single_word(history_meta["input"]))
         elif record and ok and self.cfg.get(CFG.HISTORY_ENABLED, True) and (
                 self._last_input or self._last_origin == "ocr"):
-            add_history(self._last_input or "", result,
-                        is_single_word(self._last_input),
-                        self.cfg.get(CFG.HISTORY_LIMIT, 100),
-                        is_code=(self._last_class == "code"),
-                        kind=self._history_kind(),
-                        sig=self._cache_signature())
+            self._add_history(self._last_input or "", result,
+                              is_single_word(self._last_input),
+                              self.cfg.get(CFG.HISTORY_LIMIT, 100),
+                              is_code=(self._last_class == "code"),
+                              kind=self._history_kind(),
+                              sig=self._cache_signature(), **self._partial_metadata())
 
     def has_recallable_result(self):
         """True when there is a stored result that can be re-displayed."""
@@ -2461,17 +2502,27 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                 anchor = self._window_xy(self.popup)
             except Exception:
                 anchor = None
+        context = getattr(self, "_last_result_context", None)
+        if context is not None:
+            # Recall takes over the popup. Invalidate any unfinished newer job
+            # before restoring the context that its actions must use.
+            self._begin_job()
         self._destroy_popup()
+        if context is not None:
+            self._ss = StreamSession()
+            self._last_input = context.source
+            self._last_origin = context.origin
+            self._last_class = context.content_class
+            self._last_local_dictionary_result = context.dictionary
+            self._last_dictionary_local = context.dictionary is not None
+            self._original_length = context.original_length
         ok = self._last_result_ok
         self.popup = self._make_popup(self._last_result_text, anchor=anchor,
                                       is_error=not ok,
                                       title=self._last_result_title,
-                                      highlight=ok)
-        self._maybe_add_explain_button(self.popup)
-        if ok:
-            self._maybe_add_as_text_button(self.popup)
-            self._maybe_add_ai_dictionary_button(self.popup)
-            self._maybe_add_result_actions_button(self.popup)
+                                      highlight=ok, result_actions=True)
+        if context is not None and context.primary_text is not None:
+            self.popup._primary_result = context.primary_text
         return True
 
     def run(self):
@@ -2501,6 +2552,8 @@ def _acquire_single_instance_mutex():
 
 
 if __name__ == "__main__":
+    # The history UI imports this entry by name; use the worker's lock and paths.
+    sys.modules["translator"] = sys.modules[__name__]
     _single_instance_handle = _acquire_single_instance_mutex()
     if _single_instance_handle is None:
         sys.exit(0)

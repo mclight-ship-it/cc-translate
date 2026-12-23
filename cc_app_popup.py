@@ -27,7 +27,7 @@ from cc_rich import (
     iter_rich_segments,
 )
 from cc_core import (
-    APP_NAME, CFG, ICON_PATH, ICON_PATH_DARK, ICON_PATH_LIGHT,
+    APP_DIR, APP_NAME, CFG, ICON_PATH, ICON_PATH_DARK, ICON_PATH_LIGHT,
     POPUP_CORNER_RADIUS, V2_CORNER_RADIUS, ROUND_KEY_COLOR,
     LOADING_SPINNER, LOADING_CORNER_RADIUS, LOADING_CORNER_RADIUS_V2,
     MIN_POPUP_HEIGHT_COMPACT,
@@ -384,7 +384,8 @@ class PopupMixin:
             title_lbl = tk.Label(bar, text=title if logo_img else "●  " + title,
                                  bg=popup_bg, fg=title_color,
                                  font=("Microsoft YaHei UI", 9, "bold"))
-        title_lbl.pack(side="left", anchor="center")
+        title_lbl.pack(side="left", anchor="center", padx=(0, round(6 * scale)))
+        win._header_title = title_lbl
         drag_targets.append(title_lbl)
 
         # v2: 操作 and 复制 must be the SAME width (and height) — bake both to at
@@ -396,7 +397,9 @@ class PopupMixin:
             # v2 success popups get soft translucent pills (the concept's 操作 /
             # dynamic-action style); everything else keeps the legacy text pill.
             if v2on and not is_error and not danger:
-                return self._v2_soft_button(bar, txt, cmd, min_w=action_min_w)
+                feedback = (i18n.get("result.processing"),) if txt == i18n.get("result.actions") else ()
+                return self._v2_soft_button(bar, txt, cmd, min_w=action_min_w,
+                                            feedback=feedback)
             active_bg = (theme["btn_close_active"] if danger
                          else theme["btn_active"])
             active_fg = "#ffffff" if danger else theme["fg"]
@@ -424,7 +427,8 @@ class PopupMixin:
 
             copy_btn = self._v2_soft_button(
                 bar, i18n.get("result.copy"), self._copy_result, icon="copy",
-                min_w=action_min_w)
+                min_w=action_min_w, feedback=(i18n.get("result.copied"),
+                                              i18n.get("result.copy_failed")))
             copy_btn.pack(side="right", padx=(6, 6))
             win._copy_btn = copy_btn
             win._copy_set = getattr(copy_btn, "_chip_set", None)
@@ -592,7 +596,7 @@ class PopupMixin:
         win.protocol("WM_DELETE_WINDOW", lambda: self._user_close_popup(win))
 
     def _make_popup(self, message, anchor=None, is_error=False, title=None,
-                    highlight=False, reveal=True):
+                    highlight=False, reveal=True, result_actions=False):
         t = self.theme
         win = tk.Toplevel(self.root)
         win.withdraw()
@@ -653,6 +657,8 @@ class PopupMixin:
         self._build_popup_body(
             win, card, popup_bg=popup_bg, is_error=is_error,
             highlight=highlight)
+        if result_actions:
+            self._add_result_controls(win, not is_error)
 
         # Measure, fill and paint the popup while it is still WITHDRAWN, then
         # reveal it with exactly the same two-step sequence that
@@ -709,6 +715,18 @@ class PopupMixin:
         self._bring_to_front(win)
         return win
 
+    @staticmethod
+    def _toolbar_width(win, monitor_width):
+        extra = sum(getattr(button, "_feedback_extra", 0)
+                    for button in win._btn_bar.winfo_children())
+        inset = 2 * win._card_inset
+        if win._bar.winfo_reqwidth() + extra + inset > monitor_width - 8:
+            # Keep the actions on their own row when a long title would crowd them.
+            win._header_title.pack_configure(side="top", anchor="w", pady=(0, 4))
+            win.update_idletasks()
+        win._toolbar_min_width = win._bar.winfo_reqwidth() + extra + inset
+        return win._toolbar_min_width
+
     def _size_popup(self, win, message):
         """Set the message and return the popup's exact (width, height) in px,
         measured from tkinter's own layout of the real text — not estimated.
@@ -764,7 +782,8 @@ class PopupMixin:
         # geometry take effect so the Text has its real width and the count is
         # correct. (Streaming never hit this: it reuses an already-mapped window;
         # the append path below is likewise already on-screen — hence the guard.)
-        req_w = text.winfo_reqwidth() + (shell_pad * 2)
+        # Measure the fully populated toolbar before counting wrapped lines.
+        req_w = max(text.winfo_reqwidth() + 2 * shell_pad, self._toolbar_width(win, mon_w))
         if win.winfo_ismapped():
             win.geometry(f"{req_w}x1000")
         else:
@@ -789,7 +808,7 @@ class PopupMixin:
             win._scroll.pack_forget()
         text.update_idletasks()
 
-        w = text.winfo_reqwidth() + (shell_pad * 2)
+        w = req_w
         if true_lines > max_lines:
             w += win._scroll.winfo_reqwidth()
         bar_h = win._bar.winfo_reqheight() if getattr(win, "_bar", None) else 26
@@ -881,6 +900,15 @@ class PopupMixin:
                 pass
         text.config(width=cols, height=1)
         text.update_idletasks()
+        # The opening Y can change when a scrollbar becomes necessary. Reserve
+        # its width in both layouts and measure at the actual stream width.
+        width = self._ss.fixed_w or (
+            text.winfo_reqwidth() + 2 * shell_pad + win._scroll.winfo_reqwidth())
+        width = max(width, self._toolbar_width(win, mon_w))
+        if not self._ss.fixed_w and win.winfo_x() <= -3000:
+            win.geometry(f"{width}x{win.winfo_height()}+-4000+-4000")
+            text.update_idletasks()
+        self._ss.fixed_w = width
         try:
             true_lines = int(text.count("1.0", "end", "displaylines")[0])
         except Exception:
@@ -947,17 +975,11 @@ class PopupMixin:
                 pass
         text.update_idletasks()
 
-        w = text.winfo_reqwidth() + (shell_pad * 2)
-        if true_lines > max_lines_by_height:
-            w += win._scroll.winfo_reqwidth()
         # Include the body frame's bottom pad (pady=(0, POPUP_BODY_PAD_BOTTOM)):
         # like _size_popup, this gap sits inside the card but outside the Text's
         # reqheight, so leaving it out clipped the final streamed line.
         content_h = (text.winfo_reqheight() + bar_h + (shell_pad * 2)
                      + POPUP_BODY_PAD_BOTTOM)
-
-        if not self._ss.fixed_w:
-            self._ss.fixed_w = int(w)
 
         # Opening floor is a few LINES of text (DPI-scaled via the live font),
         # NOT the tall centred-card height reserved above for positioning. The
@@ -1081,21 +1103,53 @@ class PopupMixin:
         except Exception:
             _release_topmost()
 
+    def _taskbar_photo(self, pixels):
+        photos = getattr(self, "_taskbar_photos", None)
+        if photos is None:
+            photos = self._taskbar_photos = {}
+        if pixels not in photos:
+            try:
+                from PIL import Image, ImageTk
+                # Pillow opens the largest ICO frame. Tk's iconbitmap instead
+                # stretches the first (16px) frame, even for a 48px taskbar icon.
+                with Image.open(ICON_PATH_DARK) as source:
+                    tile = source.convert("RGBA").resize(
+                        (pixels, pixels), Image.Resampling.LANCZOS)
+                photos[pixels] = ImageTk.PhotoImage(tile, master=self.root)
+            except (ImportError, OSError, ValueError, tk.TclError) as exc:
+                log_error("taskbar_icon_source", exc)
+                photos[pixels] = tk.PhotoImage(
+                    master=self.root, file=os.path.join(APP_DIR, "assets", "icon-dark.png"))
+        return photos[pixels]
+
+    def _sync_taskbar_icon(self, win):
+        try:
+            pixels = win32util.window_icon_size(win.winfo_id())
+            if pixels <= 0:
+                raise OSError("Windows did not return an icon size")
+            if getattr(win, "_taskbar_icon_pixels", None) != pixels:
+                # Supply one size: Tk will otherwise prefer any 32px variant
+                # over the desired 64px image on a 200% display.
+                win.iconphoto(win is self.root, self._taskbar_photo(pixels))
+                win._taskbar_icon_pixels = pixels
+        except (OSError, tk.TclError) as exc:
+            log_error("taskbar_icon", exc)
+
     def _apply_taskbar_identity(self, win, title=None):
-        """Give a borderless Toplevel a proper taskbar / Alt-Tab identity so its
-        hover preview shows the app name and icon rather than Tk's default
-        'tk' title and feather icon."""
+        """Use the launcher's blue CC smile on the root and all task windows."""
         try:
             if title is not None:
                 win._taskbar_title = title
             win.title(getattr(win, "_taskbar_title", None) or APP_NAME)
-        except Exception:
-            pass
-        try:
-            if os.path.exists(ICON_PATH):
-                win.iconbitmap(ICON_PATH)
-        except Exception:
-            pass
+            self._sync_taskbar_icon(win)
+            if win is not self.root and not getattr(win, "_taskbar_icon_binding", None):
+                def on_configure(event):
+                    if event.widget is win:
+                        self._sync_taskbar_icon(win)
+
+                win._taskbar_icon_binding = win.bind("<Configure>", on_configure, add="+")
+        except tk.TclError as exc:
+            log_error("taskbar_identity", exc)
 
     def _setup_rounded_window(self, win, radius):
         """Attach reliable rounded corners via window-proc subclassing. Windows
@@ -1535,7 +1589,7 @@ class PopupMixin:
 
     def _v2_soft_button(self, parent, text, cmd, *, icon=None, caret=False,
                         tooltip=None, min_w=0, grad=False, danger=False,
-                        ghost=False, font_size=10):
+                        ghost=False, font_size=10, feedback=()):
         """A soft translucent pill button (concept's 复制 / 操作 style) as a
         tk.Button whose image swaps normal<->hover. Exposes _chip_set(label) to
         re-bake the label (copy-feedback / processing text). Falls back to a
@@ -1591,6 +1645,13 @@ class PopupMixin:
         b.image = normal
         b._chip_normal = normal
         b._chip_hover = hover
+        if feedback:
+            widths = [normal.width()]
+            for label in feedback:
+                image = _bake(label, False)
+                if image is not None:
+                    widths.append(image.width())
+            b._feedback_extra = max(widths) - normal.width()
         b.bind(
             "<Enter>",
             lambda e: b.config(image=b._chip_hover)
@@ -1853,7 +1914,8 @@ class PopupMixin:
             y = oy + dy
             h = oh - dy
 
-        w = max(MIN_RESIZE_WIDTH, int(w))
+        min_width = max(MIN_RESIZE_WIDTH, getattr(win, "_toolbar_min_width", 0))
+        w = max(min_width, int(w))
         h = max(MIN_RESIZE_HEIGHT, int(h))
 
         rect = get_monitor_rect((ox, oy))
@@ -1884,7 +1946,7 @@ class PopupMixin:
             else:
                 y = max(top + 4, bottom - 4 - h)
 
-        w = max(MIN_RESIZE_WIDTH, int(w))
+        w = max(min_width, int(w))
         h = max(MIN_RESIZE_HEIGHT, int(h))
         win.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
         self._remember_window_xy(win, int(x), int(y))

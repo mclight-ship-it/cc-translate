@@ -6573,7 +6573,13 @@ class TestReshowLastResult(unittest.TestCase):
         app._last_result_text = text
         app._destroy_popup = unittest.mock.Mock()
         app._window_xy = unittest.mock.Mock(return_value=(10, 20))
-        app._make_popup = unittest.mock.Mock(return_value=unittest.mock.Mock())
+        def build_popup(message, *, is_error, result_actions, **kwargs):
+            win = unittest.mock.Mock()
+            if result_actions:
+                app._add_result_controls(win, not is_error)
+            return win
+
+        app._make_popup = unittest.mock.Mock(side_effect=build_popup)
         app._maybe_add_explain_button = unittest.mock.Mock()
         app._maybe_add_as_text_button = unittest.mock.Mock()
         app._maybe_add_result_actions_button = unittest.mock.Mock()

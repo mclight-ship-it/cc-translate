@@ -12,6 +12,8 @@ via test_full's shared root) with the UI_V2 flag ON, and assert:
 The class is skipped when Pillow (the v2 renderer) or Tk is unavailable, since
 the v2 skin degrades to legacy in exactly that case.
 """
+import ctypes
+from ctypes import wintypes
 import os
 import tempfile
 import threading
@@ -56,6 +58,76 @@ class TestSourceCardPosition(unittest.TestCase):
             (1920, 0, 3840, 1040),
         )
         self.assertEqual(position, (2100, 734))
+
+
+@unittest.skipUnless(os.name == "nt" and _V2_OK, "Windows Tk and Pillow required")
+class TestWindowsTaskbarIcon(unittest.TestCase):
+    def setUp(self):
+        self.app = tf._make_headless_app()
+
+    def _assert_smile(self, win, pixels, *, inherited=False):
+        """Compare the actual Windows bitmap, not just the size of its handle."""
+        from PIL import Image
+
+        class IconInfo(ctypes.Structure):
+            _fields_ = [("icon", wintypes.BOOL), ("x", wintypes.DWORD),
+                        ("y", wintypes.DWORD), ("mask", wintypes.HBITMAP),
+                        ("color", wintypes.HBITMAP)]
+
+        user = ctypes.WinDLL("user32")
+        gdi = ctypes.WinDLL("gdi32")
+        hwnd = wintypes.HWND(tr.win32util.get_toplevel_hwnd(win.winfo_id()))
+        if inherited:
+            get_class_icon = getattr(user, "GetClassLongPtrW", user.GetClassLongW)
+            get_class_icon.restype = wintypes.HICON
+            handle = get_class_icon(hwnd, -14)  # GCLP_HICON
+        else:
+            user.SendMessageW.restype = wintypes.HICON
+            handle = user.SendMessageW(hwnd, 0x007F, 1, 0)  # WM_GETICON, ICON_BIG
+        info = IconInfo()
+        self.assertTrue(user.GetIconInfo(wintypes.HICON(handle), ctypes.byref(info)))
+        try:
+            color = wintypes.HBITMAP(info.color)
+            count = gdi.GetBitmapBits(color, 0, None)
+            self.assertEqual(count, pixels * pixels * 4)
+            data = ctypes.create_string_buffer(count)
+            self.assertEqual(gdi.GetBitmapBits(color, count, data), count)
+        finally:
+            # GetIconInfo copies these bitmaps. The icon itself belongs to Tk.
+            for bitmap in (info.color, info.mask):
+                if bitmap:
+                    gdi.DeleteObject(wintypes.HBITMAP(bitmap))
+        with Image.open(os.path.join(tr.APP_DIR, "assets", "icon-dark.png")) as src:
+            expected = src.convert("RGBA").resize((pixels, pixels), Image.Resampling.LANCZOS)
+        self.assertTrue(data.raw == expected.tobytes("raw", "BGRA"),
+                        f"expected full-resolution {pixels}px CC smile")
+
+    def test_result_exposes_native_smile_not_upscaled_first_ico_frame(self):
+        win = self.app._make_popup("Sample translation")
+        self.addCleanup(win.destroy)
+        win.update()
+        user = ctypes.WinDLL("user32")
+        dpi = user.GetDpiForWindow(wintypes.HWND(win.winfo_id()))
+        self._assert_smile(win, user.GetSystemMetricsForDpi(11, dpi))
+
+    def test_default_icon_and_dpi_changes_reuse_original_artwork(self):
+        app = self.app
+        with mock.patch.object(tr.win32util, "window_icon_size", return_value=48) as size:
+            app._apply_taskbar_identity(app.root)
+            child = tk.Toplevel(app.root)
+            self.addCleanup(child.destroy)
+            child.update()
+            self._assert_smile(child, 48, inherited=True)
+            app._apply_taskbar_identity(child, "Sample")
+            with mock.patch.object(child, "iconphoto", wraps=child.iconphoto) as apply:
+                for px in (32, 40, 48, 56, 64, 48):
+                    size.return_value = px
+                    child.event_generate("<Configure>")
+                    child.update()
+                    self._assert_smile(child, px)
+                self.assertEqual(apply.call_count, 6)
+                self.assertIs(apply.call_args_list[2].args[1], apply.call_args.args[1])
+                self.assertEqual(child.title(), "Sample")
 
 
 @unittest.skipUnless(_V2_OK, "cc_ui_v2 renderer (Pillow) unavailable")
@@ -514,7 +586,8 @@ class TestV2ResultPopup(unittest.TestCase):
         # Same message: the v2 popup must NOT be substantially wider than legacy
         # any more — the old wide glow margin (~2x the halo inset) is gone, the
         # frame is now a thin baked hairline that adds no window width.
-        msg = "measure me"
+        # Isolate shell padding from the two skins' different toolbar widths.
+        msg = "This result is wider than either toolbar."
         legacy = self._app(v2=False)
         lw = legacy._make_popup(msg)
         legacy.popup = lw
@@ -1528,11 +1601,12 @@ class TestPopupLifecycle(unittest.TestCase):
         self.addCleanup(self._cleanup_windows)
 
     def _cleanup_windows(self):
-        for job in set(self.app.root.tk.call("after", "info")) - self.initial_after_jobs:
-            self.app.root.after_cancel(job)
+        # Let the owning widgets unregister their Tcl commands first.
         for win in self.created:
             if win.winfo_exists():
                 win.destroy()
+        for job in set(self.app.root.tk.call("after", "info")) - self.initial_after_jobs:
+            self.app.root.after_cancel(job)
         self.app.root.update()
         self.assertEqual(self.callback_errors, [])
 
@@ -1543,6 +1617,234 @@ class TestPopupLifecycle(unittest.TestCase):
     def _close_button(win):
         return next(widget for widget in win._btn_bar.winfo_children()
                     if isinstance(widget, tk.Button))
+
+    def test_recall_after_cancel_keeps_source_actions_and_primary_translation(self):
+        app = self.app
+        source = app._last_input
+        app._show_result(True, "First translation.", record=False)
+        app._apply_retranslation(True, "Bonjour.", "French", app.popup)
+        app._user_close_popup(app.popup)
+
+        with mock.patch.object(tr.threading, "Thread"):
+            app._show_loading("Another request.", use_cache=False)
+        cancelled = app._job_id
+        app._stream_update("Not yet done")
+        app._user_close_popup(app.popup)
+        self.assertTrue(app._reshow_last_result())
+        app._stream_finalize("Too late.", cancelled)
+        self.assertIn("Bonjour.", app._current_popup_text())
+        with mock.patch.object(app, "_copy_text_content") as copy:
+            app._copy_bilingual_result()
+        self.assertIn(source, copy.call_args.args[0])
+        self.assertNotIn("Another request", copy.call_args.args[0])
+        with mock.patch.object(tr.threading, "Thread") as worker:
+            app._retranslate_to("fr")
+            self.assertEqual(worker.call_args.kwargs["args"][0], source)
+            app._transform_result("formal")
+            self.assertEqual(worker.call_args.kwargs["args"][1], "First translation.")
+
+    def test_recall_supersedes_pending_job_and_restores_dictionary_context(self):
+        app = self.app
+        app._last_input = "spring"
+        app._last_dictionary_local = True
+        result = app._last_local_dictionary_result = object()
+        app._show_result(True, "Spring.", record=False)
+        with mock.patch.object(tr.threading, "Thread"):
+            app._show_loading("def f(): pass", use_cache=False)
+        pending, event = app._job_id, app._provider_cancel_event
+        self.assertTrue(app._reshow_last_result())
+        self.assertTrue(event.is_set())
+        self.assertFalse(app._job_is_current(pending))
+        self.assertIsNone(app._pending_loading_job)
+        app._stream_finalize("Wrong.", pending)
+        self.assertEqual(app._current_popup_text(), "Spring.")
+        self.assertEqual(app._last_input, "spring")
+        self.assertIs(app._last_local_dictionary_result, result)
+        self.assertTrue(app.popup._has_ai_dictionary_btn)
+        self.assertFalse(getattr(app.popup, "_has_as_text_btn", False))
+
+    def _assert_header_fits(self, win):
+        self.app.root.update()
+        for button in win._btn_bar.winfo_children():
+            if isinstance(button, tk.Button):
+                self.assertTrue(button.winfo_ismapped(), button.cget("text"))
+                self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth(),
+                                        button.cget("text"))
+                self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                     win.winfo_rootx() + win.winfo_width())
+
+    def test_tiny_cached_recalled_and_error_popups_fit_all_controls(self):
+        app = self.app
+        for skin in (True, False):
+            for layout in ("dynamic", "centered"):
+                with self.subTest(skin=skin, layout=layout):
+                    app.cfg[tr.CFG.UI_V2] = skin
+                    app.cfg[tr.CFG.POPUP_LAYOUT] = layout
+                    with mock.patch.object(tr, "find_cached_translation", return_value="OK"), \
+                            mock.patch.object(tr.threading, "Thread") as worker:
+                        app._show_loading("A very short answer.")
+                    worker.assert_not_called()
+                    self.assertTrue(app.popup._has_actions_btn)
+                    self._assert_header_fits(app.popup)
+                    app._user_close_popup(app.popup)
+                    app._reshow_last_result()
+                    self._assert_header_fits(app.popup)
+                    app._show_result(False, "Oops.", record=False)
+                    self._assert_header_fits(app.popup)
+                    app._user_close_popup(app.popup)
+
+    def test_short_followup_and_streamed_result_keep_toolbar_visible(self):
+        app = self.app
+        app._last_class = "mixed"
+        app._stream_update("OK")
+        app._stream_finalize("OK", app._job_id)
+        self._assert_header_fits(app.popup)
+        self.assertTrue(app.popup._has_explain_btn)
+        app._append_result_section("FR", "Oui.")
+        self._assert_header_fits(app.popup)
+
+    def test_toolbar_survives_copy_and_processing_feedback(self):
+        app = self.app
+        self.addCleanup(tr.i18n.initialize, tr.i18n.get_language())
+        for language in ("en_US", "zh_CN"):
+            tr.i18n.initialize(language)
+            app._show_result(True, "OK", record=False)
+            win = app.popup
+            self._assert_header_fits(win)
+            width = win.winfo_width()
+            app._set_result_actions_busy(win, True)
+            for succeeded in (True, False):
+                with mock.patch.object(app, "_copy_text_content", return_value=succeeded):
+                    win._copy_btn.invoke()
+                self._assert_header_fits(win)
+                self.assertEqual(win.winfo_width(), width)
+            app._user_close_popup(win)
+
+    def test_history_clear_failure_keeps_the_selected_row_and_reports_failure(self):
+        import translator
+        app = self.app
+        app.cfg[tr.CFG.UI_V2] = True
+        entries = [{"input": "Example input", "output": "Example result",
+                    "kind": "text", "original_length": 7000}]
+        with mock.patch.object(translator, "load_history", return_value=entries):
+            app._open_history()
+        win = app.history_win
+        self.addCleanup(TestV2ResultPopup._safe, win)
+
+        def walk(w):
+            for child in w.winfo_children():
+                yield child
+                yield from walk(child)
+
+        widgets = list(walk(win))
+        menu = next(w for w in widgets if isinstance(w, tk.Menu)
+                    and w.entrycget("end", "label") == tr.i18n.get("history.clear"))
+        detail = next(w for w in widgets if isinstance(w, tk.Text))
+        self.assertIn("7000", detail.get("1.0", "end"))
+        with mock.patch("tkinter.messagebox.askokcancel", side_effect=[False, True, True]), \
+                mock.patch.object(translator, "clear_history", side_effect=[False, True]) as clear:
+            menu.invoke("end")
+            clear.assert_not_called()
+            menu.invoke("end")
+            self.assertIn("Example result", detail.get("1.0", "end"))
+            self.assertTrue(any(isinstance(w, tk.Label) and
+                                w.cget("text") == tr.i18n.get("history.clear_failed")
+                                for w in widgets))
+            menu.invoke("end")
+            self.assertNotIn("Example result", detail.get("1.0", "end"))
+            self.assertEqual(clear.call_count, 2)
+
+    def test_quick_input_over_limit_keeps_draft_until_explicit_choice(self):
+        app = self.app
+        app.cfg[tr.CFG.MAX_CHARS] = 500
+        app._open_quick_input()
+        win = app.quick_input_win
+        self.addCleanup(TestV2ResultPopup._safe, win)
+        source = "x" * 500 + "last sentence"
+        win._quick_input_text.insert("1.0", source)
+        with mock.patch.object(app, "_show_loading") as show:
+            win._quick_input_submit_btn.invoke()
+            show.assert_not_called()
+            review = app._length_review_win
+            self.addCleanup(TestV2ResultPopup._safe, review)
+            self.assertEqual(review._editor.get("1.0", "end-1c"), source)
+            review._cancel.invoke()
+            self.assertEqual(win._quick_input_text.get("1.0", "end-1c"), source)
+            win._quick_input_submit_btn.invoke()
+            review = app._length_review_win
+            self.addCleanup(TestV2ResultPopup._safe, review)
+            review._editor.delete("1.0", "end")
+            review._editor.insert("1.0", "Edited input.")
+            app.root.update()
+            review._translate.invoke()
+            show.assert_called_once_with("Edited input.")
+        self.assertFalse(win.winfo_exists())
+
+    def test_selection_limit_requires_consent_and_records_only_the_prefix(self):
+        app = self.app
+        source = "a" * 5000 + " DO NOT SEND"
+        with mock.patch.object(tr.pyperclip, "paste", return_value=source), \
+                mock.patch.object(app, "_clipboard_sequence", return_value=2), \
+                mock.patch.object(app, "_focused_control_has_selection", return_value=True), \
+                mock.patch.object(tr.threading, "Thread") as worker:
+            app._trigger(tr.ClipboardTrigger(None, 1, False))
+            worker.assert_not_called()
+            review = app._length_review_win
+            self.addCleanup(TestV2ResultPopup._safe, review)
+            self.assertTrue(app._is_busy())
+            self.assertIn("5000", review._translate.cget("text"))
+            review._translate.invoke()
+            worker.assert_called_once()
+            prefix, job, meta = worker.call_args.kwargs["args"]
+        self.assertEqual(prefix, source[:5000])
+        self.assertEqual(meta["snapshot"].request.user_text, prefix)
+        self.assertEqual(meta["input"], prefix)
+        self.assertEqual(meta["original_length"], len(source))
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(tr, "HISTORY_PATH", os.path.join(directory, "history.json")):
+            app._record_history(job, meta, "Partial.", False)
+            entry, = tr.load_history()
+            self.assertEqual(entry["original_length"], len(source))
+            self.assertNotIn("DO NOT SEND", str(entry))
+            app._show_result(True, "Partial.", job, record=False)
+            self.assertIn(str(len(source)), app._last_result_title)
+            app._user_close_popup(app.popup)
+            app._reshow_last_result()
+            self.assertIn(str(len(source)), app._result_title())
+            self._assert_header_fits(app.popup)
+
+    def test_local_ocr_over_limit_can_cancel_without_sending(self):
+        app = self.app
+        app._last_origin = "ocr"
+        app.popup = app._make_loading_popup()
+        self.addCleanup(TestV2ResultPopup._safe, app.popup)
+        with mock.patch.object(tr.threading, "Thread") as worker:
+            app._finish_ocr_local("x" * 5001, app._job_id)
+            worker.assert_not_called()
+            review = app._length_review_win
+            self.addCleanup(TestV2ResultPopup._safe, review)
+            self.assertIsNone(app.popup)
+            review._cancel.invoke()
+            worker.assert_not_called()
+
+    def test_no_review_for_text_at_or_below_limit(self):
+        app = self.app
+        with mock.patch.object(app, "_review_long_text") as review, \
+                mock.patch.object(tr.threading, "Thread") as worker:
+            for size in (4999, 5000):
+                text = "x" * (size - 3) + "END"
+                app._show_loading(text, use_cache=False)
+                self.assertEqual(worker.call_args.kwargs["args"][0], text)
+                self.assertNotIn("original_length", worker.call_args.kwargs["args"][2])
+                app._open_quick_input()
+                win = app.quick_input_win
+                self.addCleanup(TestV2ResultPopup._safe, win)
+                win._quick_input_text.insert("1.0", text)
+                win._quick_input_submit_btn.invoke()
+                self.assertEqual(worker.call_args.kwargs["args"][0], text)
+            review.assert_not_called()
+            self.assertEqual(worker.call_count, 4)
+        app._destroy_popup()
 
     def _during_layout(self, callback):
         original_layout = self.app._layout_popup_offscreen

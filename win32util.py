@@ -12,6 +12,7 @@ platform niceties, not core logic.
 
 Public API used by translator.pyw:
     enable_dpi_awareness()
+    window_icon_size(hwnd) -> int
     get_monitor_rect(point=None) -> (left, top, right, bottom) | None
     round_apply_region(hwnd, radius)
     prefer_dwm_rounded(hwnd)
@@ -49,6 +50,21 @@ def enable_dpi_awareness():
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def window_icon_size(hwnd):
+    """Large window icon in physical pixels for the current monitor."""
+    user32 = ctypes.windll.user32
+    sm_cxicon = 11
+    dpi_for_window = getattr(user32, "GetDpiForWindow", None)
+    metric_for_dpi = getattr(user32, "GetSystemMetricsForDpi", None)
+    if dpi_for_window and metric_for_dpi:
+        dpi = dpi_for_window(wintypes.HWND(hwnd))
+        if dpi:
+            size = metric_for_dpi(sm_cxicon, dpi)
+            if size > 0:
+                return size
+    return user32.GetSystemMetrics(sm_cxicon)
 
 
 # ---------------------------------------------------------------------------

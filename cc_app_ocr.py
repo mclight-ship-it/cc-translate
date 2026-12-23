@@ -416,6 +416,14 @@ class OcrMixin:
             except Exception:
                 pass
 
+    def _reset_ocr_source(self):
+        self._last_input = None
+        self._last_origin = "ocr"
+        self._last_class = "ocr"
+        self._last_dictionary_local = False
+        self._last_local_dictionary_result = None
+        self._original_length = None
+
     def _capture_and_translate(self, x, y, w, h, image=None):
         """Persist the approved region, then translate it via the configured OCR
         engine (vision by default, or offline Windows OCR)."""
@@ -436,9 +444,7 @@ class OcrMixin:
             saved = cc_ocr.save_region(x, y, w, h, img_path)
         if not saved:
             self._cleanup_ocr_temp(img_path)
-            self._last_input = None
-            self._last_origin = "ocr"
-            self._last_class = "ocr"
+            self._reset_ocr_source()
             self._destroy_popup()
             self.popup = self._make_popup(
                 i18n.get("error.screenshot_failed"), is_error=True, title=i18n.get("error.title"),
@@ -459,9 +465,7 @@ class OcrMixin:
         synchronous asyncio.run) so a slow or wedged Windows OCR call can never
         freeze the tray app / hotkeys."""
         self._destroy_popup()
-        self._last_input = None
-        self._last_origin = "ocr"
-        self._last_class = "ocr"
+        self._reset_ocr_source()
         self._cancel_stream_flush()
         self._ss = StreamSession()
         job_id = self._begin_job()
@@ -489,24 +493,19 @@ class OcrMixin:
             return
         self._stop_animation()
         if not text:
-            self._last_input = None
-            self._last_origin = "ocr"
-            self._last_class = "ocr"
+            self._reset_ocr_source()
             self._destroy_popup()
             self.popup = self._make_popup(
                 i18n.get("error.no_text_detected"), is_error=True,
                 title=i18n.get("tray.screenshot"), highlight=False)
             return
-        text = text[: self.cfg[CFG.MAX_CHARS]]
         self._show_loading(text, origin="ocr")
 
     def _ocr_translate_vision(self, img_path):
         """Default path: send the screenshot to Claude, which reads and
         translates it in one multimodal call. Only the translation is shown."""
         self._destroy_popup()
-        self._last_input = None
-        self._last_origin = "ocr"
-        self._last_class = "ocr"
+        self._reset_ocr_source()
         self._cancel_stream_flush()
         self._ss = StreamSession()
         job_id = self._begin_job()

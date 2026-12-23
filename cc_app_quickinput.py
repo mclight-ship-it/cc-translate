@@ -24,7 +24,7 @@ import i18n
 from win32util import get_monitor_rect
 
 from cc_core import (
-    CFG, log_error, POPUP_CORNER_RADIUS, V2_CORNER_RADIUS,
+    CFG, DEFAULT_CONFIG, log_error, POPUP_CORNER_RADIUS, V2_CORNER_RADIUS,
     QUICK_INPUT_WINDOW_W, QUICK_INPUT_WINDOW_H,
 )
 
@@ -44,6 +44,98 @@ class QuickInputMixin:
     # ---------- Quick input window ----------
     def open_quick_input(self):
         self.root.after(0, self._open_quick_input)
+
+    def _text_limit(self):
+        return self.cfg.get(CFG.MAX_CHARS, DEFAULT_CONFIG[CFG.MAX_CHARS])
+
+    def _review_long_text(self, text, send, parent=None):
+        """Keep the entire draft local until the user explicitly chooses a scope."""
+        current = getattr(self, "_length_review_win", None)
+        if current is not None and current.winfo_exists():
+            self._bring_to_front(current)
+            return
+
+        win = tk.Toplevel(parent or self.root)
+        self._length_review_win = win
+        win.withdraw()
+        self._apply_taskbar_identity(win, i18n.get("length.title"))
+        if parent is not None:
+            win.transient(parent)
+        v2 = self._v2_popup_on()
+        t = self._v2_window_theme() if v2 else self.theme
+        bg, fg = t["settings_bg"], t["settings_fg"]
+        win.configure(bg=bg)
+        w, h, x, y = self._scaled_centered_box(560, 340)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.minsize(min(w, 420), min(h, 240))
+        hint = tk.Label(win, bg=bg, fg=fg, anchor="w", justify="left",
+                        wraplength=w - 40, font=("Microsoft YaHei UI", 10))
+        hint.pack(fill="x", padx=16, pady=12)
+        footer = tk.Frame(win, bg=bg)
+        footer.pack(side="bottom", fill="x", padx=16, pady=12)
+        field = tk.Frame(win, bg=bg)
+        field.pack(fill="both", expand=True, padx=16)
+        editor = tk.Text(field, wrap="word", undo=True, relief="flat", padx=10, pady=8,
+                         bg=t["list_bg"], fg=fg, insertbackground=fg,
+                         selectbackground=t["sel_bg"], font=("Microsoft YaHei UI", 11))
+        scroll = ttk.Scrollbar(field, orient="vertical", command=editor.yview)
+        scroll.pack(side="right", fill="y")
+        editor.configure(yscrollcommand=scroll.set)
+        editor.pack(fill="both", expand=True)
+        editor.insert("1.0", text)
+        editor.edit_reset()
+        win._editor = editor
+
+        def close():
+            self._length_review_win = None
+            win.destroy()
+
+        def update_hint(_event=None):
+            if _event is not None and not editor.edit_modified():
+                return
+            editor.edit_modified(False)
+            total = len(editor.get("1.0", "end-1c").strip())
+            limit = self._text_limit()
+            key = ("length.invalid" if limit <= 0 else
+                   "length.review" if total > limit else "length.ready")
+            hint.config(text=i18n.get(key).format(total=total, limit=limit),
+                        fg=t["status_err"] if limit <= 0 else fg)
+            label = (i18n.get("length.prefix").format(limit=limit)
+                     if total > limit > 0 else i18n.get("quick_input.translate"))
+            if label != win._translate.cget("text"):
+                setter = getattr(win._translate, "_chip_set", None)
+                if setter:
+                    setter(label)
+                else:
+                    win._translate.config(text=label)
+            win._translate.config(state="normal" if total and limit > 0 else "disabled")
+
+        def submit():
+            content = editor.get("1.0", "end-1c").strip()
+            limit = self._text_limit()
+            if not content or limit <= 0:
+                update_hint()
+                return
+            close()
+            send(content[:limit], len(content) if len(content) > limit else None)
+
+        if v2:
+            win._translate = self._v2_soft_button(
+                footer, i18n.get("quick_input.translate"), submit, grad=True)
+            win._cancel = self._v2_soft_button(footer, i18n.get("ui.cancel"), close)
+        else:
+            win._translate = ttk.Button(footer, command=submit)
+            win._cancel = ttk.Button(footer, text=i18n.get("ui.cancel"), command=close)
+        win._translate.pack(side="right")
+        win._cancel.pack(side="right", padx=(0, 10))
+        editor.bind("<<Modified>>", update_hint)
+        win.bind("<Escape>", lambda _e: close())
+        win.protocol("WM_DELETE_WINDOW", close)
+        update_hint()
+        win.deiconify()
+        self._bring_to_front(win)
+        win.grab_set()
+        editor.focus_set()
 
     def _v2_field_photo(self, w, h, radius, pal, scale, focused):
         """Bake the glowing input field at (w, h) as a PhotoImage, returning
@@ -374,6 +466,13 @@ class QuickInputMixin:
         status = info_lbl  # legacy code paths below reference `status`
         win._quick_input_hint = info_lbl
 
+        def send(text, original_length=None):
+            win.destroy()
+            if original_length is None:
+                self._show_loading(text)
+            else:
+                self._show_loading(text, use_cache=False, original_length=original_length)
+
         def submit(_e=None):
             text = editor.get("1.0", "end-1c").strip()
             if not text:
@@ -383,9 +482,10 @@ class QuickInputMixin:
                 return "break"
             status.config(text=hint_text if v2on else "",
                           fg=hint if v2on else t["status_err"])
-            text = text[: self.cfg[CFG.MAX_CHARS]]
-            win.destroy()
-            self._show_loading(text)
+            if len(text) > self._text_limit():
+                self._review_long_text(text, send, parent=win)
+            else:
+                send(text)
             return "break"
 
         if v2on:
