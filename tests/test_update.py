@@ -550,20 +550,37 @@ class TestBrandedLauncher(unittest.TestCase):
                 cc.ensure_branded_launcher()
             provision.assert_not_called()
 
-    def test_preview_does_not_migrate_legacy_history_or_fall_back_to_checkout(self):
+    def test_only_installed_profile_migrates_legacy_settings_and_history(self):
+        import cc_core
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(cc_core, "APP_DIR", tmp), \
+                unittest.mock.patch.dict(os.environ, {"APPDATA": tmp}):
+            for name, content in (("config.json", b"{}"), ("history.json", b"[]")):
+                legacy = Path(tmp, name)
+                legacy.write_bytes(content)
+                for preview in (True, False):
+                    with self.subTest(name=name, preview=preview), \
+                            unittest.mock.patch.object(cc_core, "ISOLATED_PREVIEW", preview), \
+                            unittest.mock.patch.object(cc_core, "DATA_DIR", cc_core._resolve_profile_dir()):
+                        path = Path(cc_core.profile_data_path(name))
+                        self.assertEqual(path, Path(tmp, cc_core.APP_NAME, name))
+                        self.assertEqual(legacy.exists(), preview)
+                        self.assertEqual(path.exists(), not preview)
+                        self.assertEqual((legacy if preview else path).read_bytes(), content)
+
+    def test_preview_refuses_unavailable_profile_instead_of_using_installation_or_checkout(self):
         import cc_core
         with tempfile.TemporaryDirectory() as tmp, \
                 unittest.mock.patch.object(cc_core, "ISOLATED_PREVIEW", True), \
-                unittest.mock.patch.object(cc_core, "APP_DIR", tmp), \
-                unittest.mock.patch.dict(os.environ, {"APPDATA": tmp}):
-            legacy = Path(tmp, "history.json")
-            legacy.write_bytes(b"[]")
-            with unittest.mock.patch.object(cc_core, "DATA_DIR", cc_core._resolve_data_dir()):
-                self.assertFalse(Path(cc_core._user_data_path(legacy.name)).exists())
-                self.assertTrue(legacy.exists())
+                unittest.mock.patch.dict(os.environ, {"APPDATA": tmp, "LOCALAPPDATA": tmp}):
             with unittest.mock.patch.object(os, "makedirs", side_effect=PermissionError):
                 with self.assertRaises(PermissionError):
-                    cc_core._resolve_data_dir()
+                    cc_core._resolve_profile_dir()
+            for invalid in ("", "relative"):
+                with unittest.mock.patch.dict(os.environ, {"APPDATA": invalid}):
+                    with self.assertRaisesRegex(ValueError, "APPDATA"):
+                        cc_core._resolve_profile_dir()
+            self.assertFalse(list(Path(tmp).iterdir()))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows launcher only")
     def test_shortcut_starts_without_python_path(self):

@@ -57,7 +57,8 @@ For a local preview, exit the running app and run `python -m tools.preview_windo
 from the checkout using the same Python environment. Do **not** redirect
 `APPDATA` first. The preview verifies and reuses the installed host without
 rewriting it, skips shortcut maintenance and self-update, and discards its
-separate settings and history on exit. To keep them, pass `--profile-root`
+separate settings and history on exit. It never imports legacy data from the
+checkout or falls back there if the profile is unavailable. To keep your preview data, pass `--profile-root`
 with an existing, separate directory. This isolates app data, not CLI sign-in.
 
 ## Provider authentication

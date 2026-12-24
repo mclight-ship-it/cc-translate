@@ -84,7 +84,7 @@ from cc_plain_paste import (
 # model prompts). Re-exported here so existing tr.<name> references resolve.
 from cc_core import (
     APP_NAME, APP_DIR, DATA_DIR, _resolve_data_dir, _user_data_path,
-    UPDATE_NOTICE_PATH,
+    profile_data_path, UPDATE_NOTICE_PATH,
     ICON_PATH, ICON_PATH_DARK, ICON_PATH_LIGHT,
     detect_system_theme, detect_taskbar_theme, tray_icon_path,
     POPUP_CORNER_RADIUS, V2_CORNER_RADIUS,
@@ -151,7 +151,7 @@ def _enable_dpi_awareness():
 _enable_dpi_awareness()
 
 
-CONFIG_PATH = _user_data_path("config.json")
+CONFIG_PATH = profile_data_path("config.json")
 POPUP_SHELL_PAD = 1  # legacy 1px border inset; popups now use the rounded colour-key card
 # (popup/window layout constants — MIN_*, RESIZE_HIT, POPUP_*_PAD_*,
 #  LOADING_CORNER_RADIUS, CENTERED_POPUP_W/H, HISTORY_WINDOW_W/H — live in
@@ -372,7 +372,7 @@ def save_config(cfg: Dict[str, Any]) -> None:
         log_error("save_config", e)
 
 
-HISTORY_PATH = _user_data_path("history.json")
+HISTORY_PATH = profile_data_path("history.json")
 CODEX_FIRST_FRAME_WAIT_SECONDS = 0.05
 CODEX_STREAM_RETRY_ERRORS = frozenset({
     "appserver_exited",

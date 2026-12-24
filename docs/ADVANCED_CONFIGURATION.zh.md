@@ -50,7 +50,8 @@ python -c "import cc_update,subprocess; subprocess.Popen([cc_update.ensure_brand
 本机试用时，先退出正在运行的应用，在源码目录用安装时的 Python 环境执行
 `python -m tools.preview_windows`，**不要事先改 `APPDATA`**。试用版只校验并
 复用已安装的启动器，不改写它，不自动维护快捷方式，也不自更新。默认退出后清理
-独立的设置和历史；若要保留，给 `--profile-root` 指定一个已有的独立目录。
+独立的设置和历史。试用版不会迁移源码目录里的旧数据，独立目录不可用时也不会
+改用源码目录。若要保留试用数据，给 `--profile-root` 指定一个已有的独立目录。
 隔离范围是应用数据，不包括 CLI 登录状态。
 
 ## Provider 认证

@@ -42,17 +42,14 @@ from cc_core import (
     APP_DIR, DATA_DIR, CFG, DEFAULT_CONFIG, POPUP_CORNER_RADIUS,
     V2_CORNER_RADIUS,
     CODEX_STREAM_MIN_CHARS,
-    _user_data_path,
+    profile_data_path,
     get_provider_labels, summarize_provider_dogfood, evaluate_codex_rollout,
 )
 from cc_providers.codex_appserver import appserver_version_supported
 
-# Paths reported in the diagnostics snapshot. Derived from the same
-# cc_core._user_data_path used by translator.pyw so the values are identical to
-# tr.CONFIG_PATH / tr.HISTORY_PATH without importing translator.pyw (which would
-# create a cycle).
-CONFIG_PATH = _user_data_path("config.json")
-HISTORY_PATH = _user_data_path("history.json")
+# Match translator.pyw's profile without importing the entry module.
+CONFIG_PATH = profile_data_path("config.json")
+HISTORY_PATH = profile_data_path("history.json")
 
 
 def _paint_round_rect(canvas, x1, y1, x2, y2, radius, *, fill, tag):
