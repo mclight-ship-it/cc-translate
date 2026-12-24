@@ -23,7 +23,7 @@ Public API used by translator.pyw:
   LEGACY_STARTUP_VBS  — path checked on first run to migrate old launchers
   SCRIPT_PATH         — absolute path to translator.pyw (used by _spawn_relauncher)
   PYTHONW             — pythonw.exe in the selected Python environment
-  LAUNCHER_PATH       — locally generated, Task Manager-branded Python host
+  LAUNCHER_DIR        — directory for the installed, Task Manager-branded host
 """
 
 import os
@@ -31,11 +31,13 @@ import re
 import subprocess
 import time
 
-from cc_core import DATA_DIR
+from cc_core import DATA_DIR, ISOLATED_PREVIEW, PREVIEW_ENV
 from cc_launcher import (
     cleanup_old_launchers as _cleanup_old_launchers,
     current_pythonw as _current_pythonw,
     ensure_branded_launcher as _ensure_branded_launcher,
+    existing_branded_launcher as _existing_branded_launcher,
+    running_launcher as _running_launcher,
 )
 
 # ---------------------------------------------------------------------------
@@ -108,7 +110,9 @@ def _git(args, timeout=15, cwd=None):
 
 
 def is_git_deploy():
-    """True when the app folder is a git working tree and git is available."""
+    """Only installed checkouts, not isolated previews, may self-update."""
+    if ISOLATED_PREVIEW:
+        return False
     rc, out, _ = _git(["rev-parse", "--is-inside-work-tree"], timeout=8)
     return rc == 0 and out == "true"
 
@@ -302,14 +306,46 @@ def _log(tag, exc):
             pass
 
 
+def preview_launch(profile_root):
+    """Resolve the installed executable BEFORE redirecting APPDATA in the child."""
+    profile_root = os.path.realpath(profile_root)
+    if not os.path.isdir(profile_root):
+        raise NotADirectoryError(profile_root)
+    data = os.path.realpath(os.path.join(profile_root, APP_NAME))
+    installed = os.path.normcase(os.path.realpath(LAUNCHER_DIR))
+    if (ISOLATED_PREVIEW or os.path.normcase(data) == installed
+            or os.path.normcase(data).startswith(installed + os.sep)
+            or os.path.dirname(data) != profile_root):
+        raise ValueError("Preview data must be separate from the installed profile")
+    host = _existing_branded_launcher(PYTHONW, LAUNCHER_DIR)
+    env = os.environ.copy()
+    env["APPDATA"] = profile_root
+    env[PREVIEW_ENV] = "1"
+    return host, env
+
+
 def ensure_branded_launcher():
     """Return the CC Translate-branded Python host, or None on creation failure."""
+    if ISOLATED_PREVIEW:
+        # On restart keep the native owner of the tray icon. Never provision
+        # a new CCTranslate.exe in the disposable data directory.
+        host = _running_launcher()
+        if not host:
+            raise OSError("Isolated previews must start through preview_launch()")
+        return host
     try:
         icon_path = ICON_PATH if os.path.isfile(ICON_PATH) else None
         return _ensure_branded_launcher(
             PYTHONW, LAUNCHER_DIR, version_string(), icon_path)
     except Exception as e:
         _log("ensure_branded_launcher", e)
+        if isinstance(e, PermissionError):
+            # An in-use executable may prevent an icon resource refresh.
+            # Do not redirect shortcuts or restart as pythonw for that reason.
+            try:
+                return _existing_branded_launcher(PYTHONW, LAUNCHER_DIR)
+            except (OSError, ValueError) as error:
+                _log("verify_existing_launcher", error)
         return None
 
 

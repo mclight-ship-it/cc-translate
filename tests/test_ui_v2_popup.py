@@ -234,20 +234,30 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertGreater(face.width(), 0)
         self.assertGreater(face.height(), 0)
 
-    def test_v2_header_has_gradient_title_and_logo(self):
+    def test_v2_header_keeps_native_title_name_with_brand_gradient_and_logo(self):
         app = self._app(v2=True)
-        win = app._make_popup("译文")
+        title = tr.i18n.get("result.auto")
+        win = app._make_popup("译文", title=title)
         app.popup = win
         self._kill_later(win)
-        # The header packs the real app-logo image label then a gradient title
-        # image label (v2 uses the brand logo, never a drawn "CC" placeholder).
         bar = getattr(win, "_btn_bar", None)
         self.assertIsNotNone(bar)
         image_labels = [c for c in bar.winfo_children()
                         if isinstance(c, tk.Label) and c.cget("image")]
-        self.assertGreaterEqual(
-            len(image_labels), 2,
-            "v2 header should show the app logo + gradient title as images")
+        self.assertEqual(len(image_labels), 2)
+        self.assertIn(win._header_title, image_labels)
+        self.assertEqual(win._header_title.cget("text"), title)
+        self.assertEqual(win._header_title.cget("fg"), app._v2_tk_colors()["accent"])
+        self.assertEqual(win._text.cget("fg"), app.theme["fg"])
+
+    def test_gradient_title_falls_back_to_its_readable_text(self):
+        app = self._app(v2=True)
+        with mock.patch.object(ccv2, "gradient_text", return_value=None):
+            win = app._make_popup("Text", title="Auto translate")
+        self._kill_later(win)
+        self.assertEqual(win._header_title.cget("text"), "Auto translate")
+        self.assertFalse(win._header_title.cget("image"))
+        self.assertEqual(win._header_title.cget("fg"), app._v2_tk_colors()["accent"])
 
     def test_local_dictionary_word_has_inline_lightning_badge(self):
         app = self._app(v2=True)
@@ -280,7 +290,7 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertEqual(font.actual("slant"), "roman")
         self.assertEqual(
             win._text.tag_cget("rich_pronunciation", "foreground"),
-            app.theme["popup_hint"])
+            app._v2_window_theme()["popup_hint"])
 
     def test_dictionary_bullets_are_neutral_normal_weight(self):
         app = self._app(v2=True)
@@ -580,6 +590,8 @@ class TestV2ResultPopup(unittest.TestCase):
                        if isinstance(c, tk.Label) and c.cget("text")]
         self.assertTrue(any("Error" in c.cget("text") for c in text_titles),
                         "error popup title should remain plain text")
+        self.assertFalse(win._header_title.cget("image"))
+        self.assertEqual(win._header_title.cget("fg"), app._v2_window_theme()["status_err"])
 
     # -- geometry / streaming ----------------------------------------------
     def test_v2_does_not_inflate_window_vs_legacy(self):
@@ -676,14 +688,11 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertIsNotNone(win)
         self.assertTrue(getattr(win, "_v2", False),
                         "quick-input should build the v2 skin when the flag is on")
-        # The Translate action is a brand-gradient pill IMAGE (not a text pill).
         btn = getattr(win, "_quick_input_submit_btn", None)
         self.assertIsNotNone(btn)
-        self.assertTrue(str(btn.cget("image")),
-                        "v2 quick-input Translate button should be a gradient "
-                        "pill image")
-        self.assertFalse(str(btn.cget("text")),
-                         "v2 gradient pill button carries no text glyph")
+        self.assertTrue(str(btn.cget("image")))
+        self.assertEqual(btn.cget("text"), tr.i18n.get("quick_input.translate"))
+        self.assertEqual(str(btn.cget("takefocus")), "1")
         self.assertEqual(
             win._quick_input_hint.cget("text"),
             tr.i18n.get("quick_input.hint"))
@@ -779,14 +788,14 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertEqual(str(btn.cget("state")), "normal")
         self.assertTrue(btn._chip_enabled)
 
-    def test_v2_quick_input_is_single_line_no_scrollbar(self):
+    def test_v2_quick_input_starts_one_line_and_grows_with_a_draft(self):
         app = self._app(v2=True)
         app._open_quick_input()
         win = app.quick_input_win
         self._kill_later(win)
         ed = getattr(win, "_quick_input_text", None)
         self.assertIsNotNone(ed)
-        self.assertEqual(str(ed.cget("wrap")), "none")
+        self.assertEqual(str(ed.cget("wrap")), "word")
         self.assertEqual(int(ed.cget("height")), 1)
         self.assertTrue(ed.bind("<Return>"),
                         "single-line field should submit on Enter")
@@ -799,6 +808,26 @@ class TestV2ResultPopup(unittest.TestCase):
                    if isinstance(c, tr.ttk.Scrollbar)]
         self.assertEqual(len(scrolls), 0,
                          "v2 single-line quick-input must have no scrollbar")
+        win.update()
+        before = win.winfo_height()
+        ed.focus_force()
+        ed.insert("1.0", "First line.")
+        ed.event_generate("<Shift-Return>")
+        ed.insert("insert", "Second line.")
+        win.update()
+        self.assertEqual(ed.get("1.0", "end-1c"), "First line.\nSecond line.")
+        self.assertGreater(win.winfo_height(), before)
+        ed.insert("end", "\nAnother line" * 80)
+        win.update()
+        self.assertLess(win.winfo_height(), before * 3)
+        ed.delete("1.0", "end")
+        win.update()
+        self.assertEqual(win.winfo_height(), before)
+        win.destroy()
+        app._open_quick_input()
+        self._kill_later(app.quick_input_win)
+        self.assertEqual(app.quick_input_win._quick_input_hint.cget("text"),
+                         tr.i18n.get("quick_input.hint_short"))
 
     def test_v2_quick_input_enter_submits(self):
         app = self._app(v2=True)
@@ -925,6 +954,44 @@ class TestV2ResultPopup(unittest.TestCase):
             c for c in image_btns
             if c.cget("text") == tr.i18n.get("settings.label.close"))
         self.assertNotEqual(close_btn.cget("text"), "result.close")
+
+    def test_small_settings_scrolls_focused_fields_but_not_footer_or_values(self):
+        app = self._app(v2=True)
+        with mock.patch.object(cc_app_settings, "get_monitor_rect",
+                               return_value=(0, 0, 800, 520)):
+            app._open_settings()
+        win = app.settings_win
+        self._kill_later(win)
+        win.update()
+        view = win._settings_viewport
+        widgets = list(tf.TestUiSmoke._walk_widgets(win))
+        combo = next(w for w in widgets if isinstance(w, ttk.Combobox))
+        buttons = {w.cget("text"): w for w in widgets if isinstance(w, tk.Button)}
+        save = buttons[tr.i18n.get("ui.save")]
+        cancel = buttons[tr.i18n.get("settings.label.cancel")]
+        check = buttons[tr.i18n.get("settings.label.check_update_action")]
+        footer = [(w.winfo_rootx(), w.winfo_rooty()) for w in (save, cancel)]
+        for button in (save, cancel):
+            self.assertTrue(button.winfo_ismapped())
+            self.assertEqual(button.winfo_width(), button.winfo_reqwidth())
+            self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                                 win.winfo_rooty() + win.winfo_height() - 8)
+        initial = combo.get()
+        combo.event_generate("<MouseWheel>", delta=-120)
+        win.update()
+        self.assertGreater(view.yview()[0], 0)
+        self.assertEqual(combo.get(), initial)
+        for widget in (check, combo, check):
+            widget.focus_force()
+            win.update()
+            dx = widget.winfo_rootx() - view.winfo_rootx()
+            dy = widget.winfo_rooty() - view.winfo_rooty()
+            self.assertGreaterEqual(dx, 0)
+            self.assertGreaterEqual(dy, 0)
+            self.assertLessEqual(dx + widget.winfo_width(), view.winfo_width())
+            self.assertLessEqual(dy + widget.winfo_height(), view.winfo_height())
+        self.assertEqual(footer, [(w.winfo_rootx(), w.winfo_rooty()) for w in (save, cancel)])
+        self.assertEqual(combo.get(), initial)
 
     def test_v2_settings_only_title_header_is_draggable(self):
         app = self._app(v2=True)
@@ -1229,6 +1296,8 @@ class TestV2ResultPopup(unittest.TestCase):
 
     def test_v2_diagnostics_uses_v2_skin(self):
         app = self._app(v2=True)
+        app._last_input = "Synthetic input"
+        app._last_origin = "text"
         app._refresh_diagnostics_window = lambda _win=None: None
         app._open_diagnostics()
         win = app.diagnostics_win
@@ -1290,10 +1359,15 @@ class TestV2ResultPopup(unittest.TestCase):
         callbacks = []
         copied = []
         app._copy_text_content = lambda text: copied.append(text) or True
+        private = "private translation\nC:\\private-path\\logs\nprivate error"
+        app._apply_diagnostics_report(win, "CLI OK", private, "share preview", "next step")
+        self.assertEqual(win._diag_text.get("1.0", "end-1c"), "share preview")
+        self.assertEqual(win._diag_action.cget("text"), "next step")
+        win._diag_toggle.invoke()
+        self.assertEqual(win._diag_text.get("1.0", "end-1c"), private)
         win.after = lambda _delay, callback: callbacks.append(callback)
-        win._diag_report = "diagnostics report"
-        app._copy_diagnostics_report(win)
-        self.assertEqual(copied, ["diagnostics report"])
+        win._diag_copy_btn.invoke()
+        self.assertEqual(copied, ["share preview"])
         self.assertEqual(str(win._diag_copy_btn.cget("takefocus")), "1")
         self.assertEqual(
             win._diag_copy_btn.cget("text"),
@@ -1302,6 +1376,53 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertEqual(
             win._diag_copy_btn.cget("text"),
             tr.i18n.get("diagnostics.copy"))
+        win._diag_toggle.invoke()
+        self.assertEqual(win._diag_text.get("1.0", "end-1c"), "share preview")
+        app._apply_diagnostics_report(win, "Failed", private, "", "try again")
+        app._copy_diagnostics_report(win)
+        self.assertEqual(copied, ["share preview"])
+        self.assertEqual(str(win._diag_copy_btn.cget("takefocus")), "0")
+        self.assertNotIn("private", win._diag_text.get("1.0", "end"))
+
+    def test_diagnostics_suggests_a_next_step_without_repeating_the_error(self):
+        from diagnostics import translation_failure_action
+        for reason, key in (("429", "retry_after_rate_limit"), ("timeout", "retry_after_timeout"),
+                            ("authentication", "check_codex_backend"), ("other", "retry_generic")):
+            self.assertEqual(translation_failure_action(reason + " PRIVATE-FIXTURE", codex=True),
+                             tr.i18n.get("diagnostics.action." + key))
+
+    def test_diagnostics_share_uses_only_app_labels_versions_and_status_flags(self):
+        app = self._app(v2=True)
+        marker = "PRIVATE-FIXTURE"
+        snapshot = {
+            "app": {"version": "5.7.299", "app_dir": marker, "config_path": marker},
+            "selected_provider": {
+                "id": "codex_cli", "label": marker, "model": marker,
+                "status": {"installed": True, "authenticated": None, "command": marker,
+                           "version": "codex-cli 0.146.0", "backend": marker,
+                           "error_code": marker, "error_detail": marker},
+                "streaming": {"last_route": {"mode": marker, "reason": marker}},
+            },
+            "last_result": {"preview": marker, "detail": marker, "title": marker},
+            "runtime_env": {"USER": marker}, "settings_sources": [{"path": marker}],
+            "local_dictionary": {"enabled": True, "path": marker, "error": marker},
+            "backend": {"label": marker, "mode": marker},
+            "recent_errors": marker, "actions": [marker], "advice": [marker],
+            "claude_cli": {"ok": True, "version": "2.1.12\n" + marker},
+            "endpoint_probe": {"ok": False, "summary": marker},
+        }
+        preview = app._format_diagnostics_share(snapshot)
+        self.assertIn("5.7.299", preview)
+        self.assertIn("0.146.0", preview)
+        self.assertIn(tr.i18n.get("diagnostics.summary.backend_unverified"), preview)
+        self.assertNotIn(marker, preview)
+        snapshot["selected_provider"]["id"] = "claude_cli"
+        snapshot["app"]["version"] = marker
+        preview = app._format_diagnostics_share(snapshot)
+        self.assertNotIn(marker, preview)
+        self.assertNotIn("2.1.12", preview)
+        self.assertIn(tr.i18n.get("diagnostics.unreachable"), preview)
+        self.assertNotIn(marker, app._diagnostics_summary_text(snapshot))
 
     def test_v2_diagnostics_flag_off_is_legacy(self):
         app = self._app(v2=False)
@@ -1433,6 +1554,35 @@ class TestV2ResultPopup(unittest.TestCase):
         self.assertEqual(
             cc_app_ocr._region_hint_position(virtual_rect, None),
             (2880, 30))
+        def placement(selection):
+            return cc_app_ocr._region_hint_position(
+                virtual_rect, (-1920, 0, 0, 1040),
+                size=(500, 40), selection=selection, margin=8)
+
+        self.assertEqual(placement((0, 200, 300, 1240)), (960, 230))
+        self.assertEqual(placement((800, 200, 1000, 800)), (960, 1210))
+        self.assertIsNone(placement((0, 0, 1920, 1240)))
+
+    def test_ocr_hint_avoids_the_selection_and_never_enters_the_crop(self):
+        app = self._app(v2=True)
+        app._ocr_selecting = False
+        app._virtual_screen_rect = lambda: (-640, 0, 640, 360)
+        screen = ccv2.Image.new("RGB", (640, 360), (102, 144, 180))
+        with mock.patch.object(cc_app_ocr.win32util, "get_monitor_rect",
+                               return_value=(-640, 0, 0, 360)):
+            app._open_region_selector(screen_image=screen)
+        win = app._ocr_overlay
+        self._kill_later(win)
+        top = win._ocr_hint_position
+        win._ocr_click_point(320, top[1])
+        self.assertGreater(win._ocr_hint_position[1], 180)
+        win._ocr_set_selection(640, 360, 0, 0)
+        self.assertIsNone(win._ocr_hint_position)
+        self.assertIsNone(win._ocr_canvas.bbox("hint"))
+        win._ocr_set_selection(80, 110, 600, 320)
+        self.assertEqual(win._ocr_hint_position, top)
+        self.assertLess(win._ocr_canvas.bbox("hint")[3], 110)
+        self.assertEqual(win._ocr_source_image.tobytes(), screen.tobytes())
 
     def test_v2_ocr_overlay_normalizes_virtual_screen_selection(self):
         app = self._app(v2=True)
@@ -1720,6 +1870,304 @@ class TestPopupLifecycle(unittest.TestCase):
                 self.assertEqual(win.winfo_width(), width)
             app._user_close_popup(win)
 
+    def test_short_card_first_frame_cache_and_recall_have_the_same_size(self):
+        app = self.app
+        self.addCleanup(tr.i18n.initialize, tr.i18n.get_language())
+        for language in ("en_US", "zh_CN"):
+            tr.i18n.initialize(language)
+            app.cfg[tr.CFG.UI_V2] = True
+            source = "Please check the agenda before the meeting."
+            result = "请在会议前确认议程。"
+            with mock.patch.object(tr.threading, "Thread"):
+                app._show_loading(source, use_cache=False)
+            app._stream_update("请在")
+            self._assert_header_fits(app.popup)
+            win = app.popup
+            self.assertEqual(win._actions_btn.cget("state"), "disabled")
+            size = win.winfo_width(), win.winfo_height()
+            app._stream_finalize(result, app._job_id)
+            self._assert_header_fits(win)
+            self.assertEqual(win._actions_btn.cget("state"), "normal")
+            self.assertEqual((win.winfo_width(), win.winfo_height()), size)
+            app._user_close_popup(win)
+            for cached in (False, True):
+                if cached:
+                    with mock.patch.object(tr, "find_cached_translation", return_value=result):
+                        app._show_loading(source)
+                else:
+                    app._reshow_last_result()
+                self._assert_header_fits(app.popup)
+                self.assertEqual((app.popup.winfo_width(), app.popup.winfo_height()), size)
+                app._user_close_popup(app.popup)
+
+    def test_compare_uses_primary_text_and_collapses_without_retranslation(self):
+        app = self.app
+        app._show_result(True, "Answer.", record=False)
+        win = app.popup
+        app._apply_retranslation(True, "Autre réponse.", "French", win)
+        win.update()
+        size = win.winfo_width(), win.winfo_height()
+        with mock.patch.object(app, "_copy_text_content", return_value=True) as copy, \
+                mock.patch.object(tr.threading, "Thread") as worker, \
+                mock.patch.object(tr, "add_history") as add:
+            win._actions_btn.invoke()
+            win.update()
+            menu = app._v2_actions_menu_win
+            menu.focus_force()
+            menu.event_generate("<Return>")
+            win.update()
+            self.assertIsNone(app._v2_actions_menu_win)
+            for key in ("Tab",) * 7 + ("Shift-Tab",) * 7:
+                focus = win.focus_get()
+                self.assertIsNotNone(focus)
+                self.assertTrue(str(focus).startswith(str(win._comparison) + "."))
+                focus.event_generate(f"<{key}>")
+                win.update()
+            win._comparison._translation.invoke()
+            copy.assert_called_once_with("Answer.")
+            win._comparison._bilingual.invoke()
+            self.assertIn(app._last_input, copy.call_args.args[0])
+            self.assertNotIn("Autre", copy.call_args.args[0])
+            win.event_generate("<Escape>")
+            win.update()
+            self.assertIsNone(win._comparison)
+            self.assertEqual(size, (win.winfo_width(), win.winfo_height()))
+            self.assertIn("Autre réponse.", app._current_popup_text())
+            worker.assert_not_called()
+            add.assert_not_called()
+
+    def test_short_comparison_has_room_for_wrapping(self):
+        app = self.app
+        app._last_input = ("The next guided tour starts at 2:30 p.m.\n"
+                           "Please meet at the east entrance ten minutes early.")
+        app._show_result(True, "下午两点半开始。请提前十分钟在东门集合。", record=False)
+        win = app.popup
+        win.update()
+        app._open_comparison(win)
+        win.update()
+        readers = [widget for widget in tf.TestUiSmoke._walk_widgets(win._comparison)
+                   if isinstance(widget, tk.Text)]
+        self.assertEqual(len(readers), 2)
+        for reader in readers:
+            self.assertEqual(reader.yview(), (0.0, 1.0))
+
+    def test_compare_summary_excludes_only_the_recognized_summary(self):
+        app = self.app
+        app._result_summarized = True
+        app._show_result(True, "## Summary\n- Main point.\n\n## Translation\nFull text.", record=False)
+        app.root.update()
+        win = app.popup
+        app._open_comparison(win)
+        with mock.patch.object(app, "_copy_text_content", return_value=True) as copy:
+            win._comparison._translation.invoke()
+            copy.assert_called_once_with("Full text.")
+        app._close_comparison(win)
+        self.assertIn("Main point.", app._current_popup_text())
+
+    def test_compare_never_drops_unmarked_or_ambiguous_sections(self):
+        app = self.app
+        app._result_summarized = True
+        examples = (
+            "Summary\nThe original story.\nTranslation\nA chapter title.",
+            "## Summary\nA story.\n\n```\n## Translation\ncode\n```",
+            "## Summary\nA story.\n## Translation\nA.\n## Translation\nB.",
+            "## Summary\nA story.\n## Translation",
+        )
+        with mock.patch.object(app, "_copy_text_content", return_value=True) as copy:
+            for message in examples:
+                app._show_result(True, message, record=False)
+                win = app.popup
+                win.update()
+                expected = app._current_popup_text()
+                app._open_comparison(win)
+                win._comparison._translation.invoke()
+                self.assertEqual(copy.call_args.args, (expected,))
+                app._user_close_popup(win)
+
+    def test_heading_heights_leave_the_complete_last_line_visible(self):
+        app = self.app
+        sample = "## Intro\nFirst line.\n## Second section\nLast line."
+        for stream in (False, True):
+            if stream:
+                app._stream_update(sample)
+                app._stream_finalize(sample, app._job_id)
+            else:
+                app._show_result(True, sample, record=False)
+            win = app.popup
+            win.update()
+            self.assertFalse(win._scroll.winfo_ismapped())
+            self.assertEqual(win._text.yview(), (0.0, 1.0))
+            self.assertIsNotNone(win._text.dlineinfo("end-1c"))
+            app._user_close_popup(win)
+
+    def test_large_font_stream_reserves_the_scrollbar_before_text(self):
+        app = self.app
+        app.cfg[tr.CFG.FONT_SIZE] = 20
+        app._last_input = "Check the train schedule before you leave. " * 20
+        message = "\n".join(f"{i}. Check the train schedule." for i in range(150))
+        app._stream_update(message)
+        win = app.popup
+        win.update()
+        self.assertTrue(win._scroll.winfo_ismapped())
+        self.assertEqual(win._scroll.winfo_width(), win._scroll.winfo_reqwidth())
+        win._text.yview_moveto(0.35)
+        app._ss.user_scrolled = True
+        win.update()
+        before = win._text.index("@0,0").split(".")[0]
+        app._stream_finalize(message + "\nNext line.", app._job_id)
+        win.update()
+        self.assertEqual(win._text.index("@0,0").split(".")[0], before)
+        self.assertTrue(win._scroll.winfo_ismapped())
+
+    def test_actions_language_page_keyboard_and_recent_selection(self):
+        app = self.app
+        app._show_result(True, "Result.", record=False)
+        win = app.popup
+        win._actions_btn.invoke()
+        win.update()
+        menu = app._v2_actions_menu_win
+        menu.focus_force()
+        with mock.patch.object(tr.threading, "Thread") as worker:
+            for key in ("Home", "Down", "Down", "Right", "Down", "Return"):
+                menu.event_generate(f"<KeyPress-{key}>")
+                win.update()
+            worker.assert_called_once()
+        self.assertIsNone(app._v2_actions_menu_win)
+        self.assertEqual(app._recent_retranslation, "en")
+        self.assertIn(app._language_items()["en"][1],
+                      [label for _, label, _ in app._build_result_action_items(win)])
+        app._apply_retranslation(False, "Test failure", "EN", win)
+        self.assertEqual(app._current_popup_text(), "Result.")
+        self.assertEqual(win._action_error.cget("text"), tr.i18n.get("result.action_failed"))
+        win._actions_btn.invoke()
+        win.update()
+        menu = app._v2_actions_menu_win
+        menu.focus_force()
+        menu.event_generate("<Escape>")
+        win.update()
+        self.assertIsNone(app._v2_actions_menu_win)
+        self.assertTrue(win.winfo_exists())
+
+    def test_loading_cancel_invalidates_job_but_focus_dismissal_does_not(self):
+        app = self.app
+        for cancel in (False, True):
+            job = app._begin_job()
+            app.popup = app._make_loading_popup()
+            self.addCleanup(TestV2ResultPopup._safe, app.popup)
+            if cancel:
+                app.popup._cancel_btn.invoke()
+            else:
+                app._dismiss_loading_popup()
+            self.assertEqual(app._job_is_current(job), not cancel)
+            self.assertIsNone(app.popup)
+
+    def test_fast_close_cancels_pending_presentation_timers(self):
+        app = self.app
+        with mock.patch.object(tr.win32util, "activate_foreground", return_value=False):
+            win = app.popup = app._make_loading_popup()
+        self.addCleanup(TestV2ResultPopup._safe, win)
+        timers = set(win._window_jobs)
+        self.assertTrue(timers)
+        self.assertTrue(timers.issubset(app.root.tk.call("after", "info")))
+        app._user_close_popup(win)
+        self.assertTrue(timers.isdisjoint(app.root.tk.call("after", "info")))
+        self.assertFalse(win._window_jobs)
+
+    def test_tab_to_cancel_is_not_focus_dismissal(self):
+        app = self.app
+        job = app._begin_job()
+        win = app.popup = app._make_loading_popup()
+        self.addCleanup(TestV2ResultPopup._safe, win)
+        win.focus_force()
+        win.update()
+        win._dismiss_armed = True
+        win.event_generate("<Tab>")
+        win.update()
+        self.assertIs(app.popup, win)
+        self.assertIs(win.focus_get(), win._cancel_btn)
+        win._cancel_btn.event_generate("<Return>")
+        win.update()
+        self.assertFalse(app._job_is_current(job))
+        self.assertIsNone(app.popup)
+
+    def test_image_error_offers_to_recapture_instead_of_retrying_missing_text(self):
+        app = self.app
+        app._reset_ocr_source()
+        app._show_result(False, "Try again.", record=False)
+        self.assertEqual(app.popup._retry_btn.cget("text"), tr.i18n.get("result.recapture"))
+        with mock.patch.object(app, "_ocr_from_menu") as start, \
+                mock.patch.object(app, "_show_loading") as send:
+            app.popup._retry_btn.invoke()
+            start.assert_called_once_with()
+            send.assert_not_called()
+
+    def test_history_keyboard_search_refresh_and_copy_match_the_readable_entry(self):
+        import translator
+        app = self.app
+        app.cfg[tr.CFG.UI_V2] = True
+        sources = encode_source_details([{
+            "id": "test", "label": "Example", "version": "2", "license": "CC BY 4.0",
+        }])
+        title = "## spring [[cc-instant]]\n- season\n"
+        full = title + "- water\n" + sources
+        collapsed = title + encode_more_senses(1, full) + "\n" + sources
+        code = "```python\nprint('**literal**')\n```"
+        entries = [
+            {"input": "check", "output": code, "kind": "code"},
+            {"input": "spring", "output": collapsed, "kind": "dict"},
+        ]
+        with mock.patch.object(translator, "load_history", return_value=entries) as load:
+            app._open_history()
+            win = app.history_win
+            self.addCleanup(TestV2ResultPopup._safe, win)
+            win.update()
+            search, rows, detail = win._history_search, win._history_list, win._history_detail
+            widgets = list(tf.TestUiSmoke._walk_widgets(win))
+            button = next(w for w in widgets if isinstance(w, tk.Button)
+                          and w.cget("text") == tr.i18n.get("history.copy_result"))
+            menu = next(w for w in widgets if isinstance(w, tk.Menu)
+                        and w.entrycget(0, "label") == tr.i18n.get("history.copy_bilingual"))
+            copied = []
+            app._copy_text_content = lambda data: copied.append(data) or True
+            button.invoke()
+            self.assertEqual(copied[0], code)
+            search.focus_force()
+            win.update()
+            self.assertEqual(search.get(), "")
+            search.event_generate("<Down>")
+            win.update()
+            self.assertEqual(rows.selected_index(), 1)
+            search.event_generate("<Return>")
+            win.update()
+            self.assertEqual(win.focus_get(), detail)
+            button.invoke()
+            menu.invoke(0)
+            for text in (detail.get("1.0", "end"), *copied[1:]):
+                self.assertIn("water", text)
+                self.assertIn("Example 2 (CC BY 4.0)", text)
+                self.assertNotIn("[[cc-", text)
+            self.assertIn(tr.i18n.get("result.source_label"), copied[-1])
+            detail.event_generate("<Control-f>")
+            win.update()
+            self.assertEqual(win.focus_get(), search)
+            search.insert(0, "water")
+            self.assertEqual(len(rows.entries), 1)
+            entries.insert(0, {"input": "water", "output": "new result"})
+            app._open_history()
+            load.assert_called_with(strict=True)
+            self.assertEqual(search.get(), "water")
+            self.assertEqual(len(rows.entries), 2)
+            self.assertEqual(rows.selected_index(), 1)
+            self.assertEqual(entries[-1]["output"], collapsed)
+            load.side_effect = translator.HistoryReadError
+            app._open_history()
+            with mock.patch.object(translator, "clear_history") as clear, \
+                    mock.patch("tkinter.messagebox.askokcancel", return_value=True):
+                menu.invoke("end")
+                clear.assert_not_called()
+            self.assertEqual(rows.selected_index(), 1)
+            self.assertIn("water", detail.get("1.0", "end"))
+
     def test_history_clear_failure_keeps_the_selected_row_and_reports_failure(self):
         import translator
         app = self.app
@@ -1826,6 +2274,29 @@ class TestPopupLifecycle(unittest.TestCase):
             self.assertIsNone(app.popup)
             review._cancel.invoke()
             worker.assert_not_called()
+
+    def test_review_shell_highlight_is_the_exact_omitted_suffix(self):
+        app = self.app
+        app.cfg[tr.CFG.MAX_CHARS] = 500
+        prefix = "A\n" + "x" * 497 + "\U0001f642"
+        send = mock.Mock()
+        app._review_long_text("  " + prefix + "tail", send)
+        win = app._length_review_win
+        self.addCleanup(TestV2ResultPopup._safe, win)
+        win.update()
+        self.assertTrue(win._v2 and win.overrideredirect())
+        self.assertIsNotNone(win._round_canvas)
+        self.assertEqual(win._count.cget("text"), "504 / 500")
+        win._jump.invoke()
+        self.assertEqual(win._editor.index("insert"), win._editor.index("omitted.first"))
+        self.assertEqual(win._editor.get("omitted.first", "end-1c"), "tail")
+        send.assert_not_called()
+        win._editor.delete("omitted.first", "end")
+        win.update()
+        self.assertFalse(win._jump.winfo_ismapped())
+        self.assertFalse(win._editor.tag_ranges("omitted"))
+        win._translate.invoke()
+        send.assert_called_once_with(prefix, None)
 
     def test_no_review_for_text_at_or_below_limit(self):
         app = self.app

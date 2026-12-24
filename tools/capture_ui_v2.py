@@ -221,10 +221,10 @@ def synthetic_diagnostics_report(tr):
     if tr.i18n.get_language() == "zh_CN":
         report = (
             "\u3010\u6982\u89c8\u3011\n"
-            "- \u7248\u672c: 4.5.244\n"
+            "- \u7248\u672c: 5.7.299\n"
             "- \u6a21\u578b\u670d\u52a1: OpenAI GPT (Codex)\n"
             "- \u6a21\u578b: \u667a\u80fd\u8def\u7531\uff08\u6781\u901f\uff09\n"
-            "- Codex CLI: 0.42.0\n"
+            "- Codex CLI: 0.146.0\n"
             "- \u767b\u5f55\u72b6\u6001: ChatGPT \u8ba2\u9605\u5df2\u8fde\u63a5\n"
             "- Codex \u6d41\u5f0f\u8f93\u51fa: \u5c31\u7eea\n\n"
             "\u3010\u5efa\u8bae\u3011\n"
@@ -238,10 +238,10 @@ def synthetic_diagnostics_report(tr):
     else:
         report = (
             "\u3010Overview\u3011\n"
-            "- Version: 4.5.244\n"
+            "- Version: 5.7.299\n"
             "- Model service: OpenAI GPT (Codex)\n"
             "- Model: Smart routing (fast)\n"
-            "- Codex CLI: 0.42.0\n"
+            "- Codex CLI: 0.146.0\n"
             "- Login: ChatGPT subscription connected\n"
             "- Codex streaming: Ready\n\n"
             "\u3010Recommendations\u3011\n"
@@ -379,9 +379,11 @@ def _build_surface(tr, app, surface):
         app.popup = win
         return win
     if surface == "result":
-        message = "一个小改动就能让整个工作流感觉更快。"
+        entry = synthetic_history()[0]
+        app._last_input = entry["input"]
         win = app._make_popup(
-            message, title=tr.i18n.get("result.title"), highlight=True)
+            entry["output"], title=tr.i18n.get("result.auto"),
+            highlight=True, result_actions=True)
         app.popup = win
         return win
     if surface == "code":
@@ -407,26 +409,25 @@ def _build_surface(tr, app, surface):
             "平均时间复杂度为 **O(n log n)**。"
         )
         win = app._make_popup(
-            message, title=app._result_title(True), highlight=True)
+            message, title=app._result_title(True), highlight=True, result_actions=True)
         app.popup = win
-        app._maybe_add_as_text_button(win)
         return win
     if surface == "summary":
         app._last_input = (
             "Large language models have rapidly moved from research "
             "demonstrations into everyday tools.")
         app._last_class = "text"
+        app._result_summarized = True
         message = (
-            "**摘要**\n"
+            "## 摘要\n"
             "- 大语言模型正快速从研究演示走向日常工具\n"
             "- 它们正在改变写作、编程与学习方式\n\n"
-            "**完整译文**\n"
+            "## 译文\n"
             "大语言模型正走进日常工具，改变写作、编程和学习。"
         )
         win = app._make_popup(
-            message, title=app._result_title(True), highlight=True)
+            message, title=app._result_title(True), highlight=True, result_actions=True)
         app.popup = win
-        app._maybe_add_result_actions_button(win)
         return win
     if surface == "dictionary":
         from cc_dictionary_format import format_dictionary_result
@@ -449,13 +450,12 @@ def _build_surface(tr, app, surface):
         app._last_local_dictionary_result = synthetic_dictionary_result()
         win = app._make_popup(
             base + divider + supplement,
-            title=tr.i18n.get("result.title_dict"),
-            highlight=True,
+            title=app._result_title(True),
+            highlight=True, result_actions=True,
         )
         app.popup = win
         win._dictionary_base_result = base
         win._dictionary_ai_supplement = supplement
-        app._maybe_add_ai_dictionary_button(win)
         return win
     if surface == "error":
         message = (
@@ -484,9 +484,18 @@ def _build_surface(tr, app, surface):
         return app.settings_win
     if surface == "diagnostics":
         summary, report = synthetic_diagnostics_report(tr)
+        share = app._format_diagnostics_share({
+            "app": {"version": "5.7.299"},
+            "selected_provider": {
+                "id": "codex_cli",
+                "status": {"installed": True, "authenticated": True, "version": "0.146.0"},
+                "streaming": {"enabled": True, "version_supported": True},
+            },
+        })
         app._refresh_diagnostics_window = lambda win=None: (
             app._apply_diagnostics_report(
-                win or app.diagnostics_win, summary, report))
+                win or app.diagnostics_win, summary, report, share,
+                tr.i18n.get("diagnostics.advice.no_obvious_issue")))
         app._open_diagnostics()
         return app.diagnostics_win
     if surface == "ocr-overlay":

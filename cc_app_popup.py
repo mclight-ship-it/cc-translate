@@ -24,8 +24,9 @@ import win32util
 from win32util import get_monitor_rect
 from cc_rich import (
     decode_more_senses, decode_more_senses_text, decode_source_details,
-    iter_rich_segments,
+    iter_rich_segments, source_caption,
 )
+from cc_app_sections import clear_sections, render_document
 from cc_core import (
     APP_DIR, APP_NAME, CFG, ICON_PATH, ICON_PATH_DARK, ICON_PATH_LIGHT,
     POPUP_CORNER_RADIUS, V2_CORNER_RADIUS, ROUND_KEY_COLOR,
@@ -37,7 +38,7 @@ from cc_core import (
     POPUP_BAR_PAD_X, POPUP_BAR_PAD_TOP, POPUP_BAR_PAD_BOTTOM,
     POPUP_BODY_PAD_X, POPUP_BODY_PAD_BOTTOM, POPUP_TEXT_PAD_X, POPUP_TEXT_PAD_Y,
     CENTERED_POPUP_W, CENTERED_POPUP_H, HISTORY_WINDOW_W, HISTORY_WINDOW_H,
-    resolve_theme_name, ui_v2_enabled,
+    is_single_word, resolve_theme_name, ui_v2_enabled,
     log_error, log_perf,
 )
 
@@ -270,6 +271,13 @@ class PopupMixin:
         )
         hint.pack(side="left")
         win._hint_label = hint
+        if v2on:
+            win._cancel_btn = self._v2_ghost_button(
+                row, lambda: self._user_close_popup(win), icon="close", danger=True,
+                tooltip=i18n.get("result.cancel"))
+            win._cancel_btn.pack(side="left", padx=(10, 0))
+            win.bind("<Escape>", lambda e: self._user_close_popup(win))
+            win.protocol("WM_DELETE_WINDOW", lambda: self._user_close_popup(win))
 
         win.update_idletasks()
         # The v2 shell insets the content card by _card_inset (not the full
@@ -305,7 +313,18 @@ class PopupMixin:
         # the user never sees it. Only a genuine, later focus loss should close
         # it.
         win._dismiss_armed = False
-        win.bind("<FocusOut>", lambda e: self._on_loading_focus_out(win))
+
+        def check_focus():
+            if win is not self.popup or not win.winfo_exists():
+                return
+            focused = win.focus_displayof()
+            if focused is None or focused.winfo_toplevel() is not win:
+                self._on_loading_focus_out(win)
+
+        # Tab from the window to its own cancel button also sends FocusOut.
+        # Check the settled focus, never a transient handoff to a child.
+        win.bind("<FocusOut>", lambda _e: self.root.after(0, check_focus)
+                 if win._dismiss_armed else None)
 
         def _arm_loading_dismiss():
             try:
@@ -315,8 +334,9 @@ class PopupMixin:
                 pass
 
         try:
-            win.after(600, _arm_loading_dismiss)
-        except Exception:
+            self._window_after(win, 600, _arm_loading_dismiss)
+        except tk.TclError as exc:
+            log_error("arm_loading_dismiss", exc)
             win._dismiss_armed = True
         return win
 
@@ -369,17 +389,12 @@ class PopupMixin:
             drag_targets.append(logo_lbl)
 
         if v2on and not is_error:
-            # v2: the tri-colour brand gradient title (an image, not a glyph).
-            title_img = self._v2_photo(
-                ("title", title, round(scale, 2)),
-                lambda: ccv2.gradient_text(
-                    title, ccv2.load_font("bold", 13, scale)))
-        else:
-            title_img = None
-        if title_img is not None:
-            title_lbl = tk.Label(bar, image=title_img, bg=popup_bg, bd=0,
-                                 highlightthickness=0)
-            title_lbl.image = title_img
+            title_lbl = self._v2_title_label(
+                bar, title, bg=popup_bg, accent=accent, scale=scale,
+                cache_tag="title", size=13)
+        elif v2on:
+            title_lbl = tk.Label(bar, text=title, bg=popup_bg, bd=0,
+                                 fg=title_color, font=("Microsoft YaHei UI", 10))
         else:
             title_lbl = tk.Label(bar, text=title if logo_img else "●  " + title,
                                  bg=popup_bg, fg=title_color,
@@ -388,18 +403,16 @@ class PopupMixin:
         win._header_title = title_lbl
         drag_targets.append(title_lbl)
 
-        # v2: 操作 and 复制 must be the SAME width (and height) — bake both to at
-        # least this device width so they read as a matched pair, not two random
-        # sizes. Height is already unified via SOFT_BTN_H_PTS.
         action_min_w = ccv2.scaled(V2_ACTION_BTN_MIN_W_PTS, scale) if ccv2 else 0
 
         def _mk_btn(txt, cmd, danger=False):
-            # v2 success popups get soft translucent pills (the concept's 操作 /
-            # dynamic-action style); everything else keeps the legacy text pill.
-            if v2on and not is_error and not danger:
-                feedback = (i18n.get("result.processing"),) if txt == i18n.get("result.actions") else ()
+            if v2on and not danger:
+                if txt == i18n.get("result.actions"):
+                    return self._v2_soft_button(
+                        bar, txt, cmd, icon="more", ghost=True,
+                        tooltip=txt, feedback=(i18n.get("result.processing"),))
                 return self._v2_soft_button(bar, txt, cmd, min_w=action_min_w,
-                                            feedback=feedback)
+                                            primary=is_error)
             active_bg = (theme["btn_close_active"] if danger
                          else theme["btn_active"])
             active_fg = "#ffffff" if danger else theme["fg"]
@@ -411,12 +424,10 @@ class PopupMixin:
                 font=("Microsoft YaHei UI", 9), padx=9, pady=1,
             )
 
-        if v2on and not is_error:
-            # v2: soft-pill primary action + light ghost-icon window controls,
-            # all baked to the same height so they share one baseline (no
-            # floating-high pushpin). Airy, even spacing — the concept's cluster.
+        if v2on:
             close_btn = self._v2_ghost_button(
-                bar, lambda: self._user_close_popup(win), icon="close", danger=True)
+                bar, lambda: self._user_close_popup(win), icon="close", danger=True,
+                tooltip=i18n.get("settings.label.close"))
             close_btn.pack(side="right", padx=(0, 2))
 
             pin_btn = self._v2_ghost_button(
@@ -428,7 +439,8 @@ class PopupMixin:
             copy_btn = self._v2_soft_button(
                 bar, i18n.get("result.copy"), self._copy_result, icon="copy",
                 min_w=action_min_w, feedback=(i18n.get("result.copied"),
-                                              i18n.get("result.copy_failed")))
+                                              i18n.get("result.copy_failed"),
+                                              i18n.get("result.copy_all")))
             copy_btn.pack(side="right", padx=(6, 6))
             win._copy_btn = copy_btn
             win._copy_set = getattr(copy_btn, "_chip_set", None)
@@ -460,8 +472,15 @@ class PopupMixin:
         win._btn_bar = bar
         win._mk_bar_btn = _mk_btn
         if is_error:
-            retry_btn = _mk_btn(i18n.get("result.retranslate"), self._retry)
+            no_source = getattr(self, "_last_origin", None) == "ocr" and not self._last_input
+            retry_btn = _mk_btn(i18n.get(
+                "result.recapture" if no_source else "result.retranslate"), self._retry)
             retry_btn.pack(side="right", padx=(0, 4))
+            win._retry_btn = retry_btn
+            if v2on:
+                win._diagnose = self._v2_ghost_button(
+                    bar, self.open_diagnostics, icon="info", tooltip=i18n.get("diagnostics.title"))
+                win._diagnose.pack(side="right", padx=(0, 4))
 
         # Legacy keeps a hairline under the header; v2 drops it (the concept has
         # no divider between the title and the translation body).
@@ -487,8 +506,7 @@ class PopupMixin:
         t = self.theme
         accent = t.get("accent", "#7aa2f7")
         hint = t.get("popup_hint", t["hint_fg"])
-        # v2 pin is an image chip: a filled brand-violet "active" disc while
-        # pinned (a clear state change), back to the transparent rest otherwise.
+        # The active chip carries the rotated red pin.
         if getattr(pin_btn, "_chip_active", None) is not None:
             pin_btn._active = bool(win._pinned)
             pin_btn.config(image=(pin_btn._chip_active if win._pinned
@@ -516,9 +534,9 @@ class PopupMixin:
             insertwidth=0,
             selectbackground=self.theme["sel_bg"],
             highlightthickness=0,
-            spacing1=3,
-            spacing2=5,
-            spacing3=3,
+            spacing1=2 if win._v2 else 3,
+            spacing2=round(3 * self._ui_scale()) if win._v2 else 5,
+            spacing3=2 if win._v2 else 3,
             width=1,
             height=1,
             yscrollcommand=scroll.set,
@@ -592,11 +610,20 @@ class PopupMixin:
         win.bind("<ButtonPress-1>", self._popup_press)
         win.bind("<B1-Motion>", self._popup_drag)
         win.bind("<ButtonRelease-1>", self._popup_release)
-        win.bind("<Escape>", lambda e: self._user_close_popup(win))
+        def escape(_event):
+            comparison = getattr(win, "_comparison", None)
+            if comparison is not None and comparison._lookup.word:
+                comparison._lookup.close()
+            elif comparison is not None:
+                self._close_comparison(win)
+            else:
+                self._user_close_popup(win)
+            return "break"
+        win.bind("<Escape>", escape)
         win.protocol("WM_DELETE_WINDOW", lambda: self._user_close_popup(win))
 
     def _make_popup(self, message, anchor=None, is_error=False, title=None,
-                    highlight=False, reveal=True, result_actions=False):
+                    highlight=False, reveal=True, result_actions=False, document=None):
         t = self.theme
         win = tk.Toplevel(self.root)
         win.withdraw()
@@ -630,12 +657,23 @@ class PopupMixin:
         # The result popup is edge-resizable (the thin v2 ring falls through to
         # the resize handler; see _rounded_shell_v2 and _resize_hit).
         win._v2_resizable = True
+        win._source_text = getattr(self, "_last_input", None)
+        win._summarized = getattr(self, "_result_summarized", False)
+        win._original_length = getattr(self, "_original_length", None)
+        win._reading_width = 0
         if win._v2:
+            t = self._v2_window_theme()
             v2c = self._v2_tk_colors()
             popup_bg = v2c["panel"]
             popup_border = v2c["border"]
             hint = v2c["hint"]
             accent = v2c["accent"]
+            src = win._source_text
+            if src and not is_error and not is_single_word(src):
+                short = (len(src) <= 100 and src.count("\n") <= 2
+                         and getattr(self, "_last_class", "text") == "text")
+                win._reading_width = (round(372 * self._ui_scale()) if short
+                                      else self._centered_width_px())
 
         # Rounded corners via a transparent colour key (genuinely transparent on
         # this environment, unlike SetWindowRgn cut-outs which render black). v2
@@ -659,6 +697,8 @@ class PopupMixin:
             highlight=highlight)
         if result_actions:
             self._add_result_controls(win, not is_error)
+            if not is_error:
+                self._prepare_result_content(win, message, document)
 
         # Measure, fill and paint the popup while it is still WITHDRAWN, then
         # reveal it with exactly the same two-step sequence that
@@ -717,15 +757,31 @@ class PopupMixin:
 
     @staticmethod
     def _toolbar_width(win, monitor_width):
-        extra = sum(getattr(button, "_feedback_extra", 0)
-                    for button in win._btn_bar.winfo_children())
+        bar = win._btn_bar
+        extra = sum(max(0, button._feedback_width - button._chip_normal.width())
+                    for button in bar.winfo_children() if hasattr(button, "_feedback_width"))
         inset = 2 * win._card_inset
-        if win._bar.winfo_reqwidth() + extra + inset > monitor_width - 8:
+        if bar.winfo_reqwidth() + 2 * POPUP_BAR_PAD_X + extra + inset > monitor_width - 8:
             # Keep the actions on their own row when a long title would crowd them.
             win._header_title.pack_configure(side="top", anchor="w", pady=(0, 4))
             win.update_idletasks()
-        win._toolbar_min_width = win._bar.winfo_reqwidth() + extra + inset
+        # Feedback changes only the button row, not an error underneath it.
+        win._toolbar_min_width = max(win._bar.winfo_reqwidth(),
+                                     bar.winfo_reqwidth() + 2 * POPUP_BAR_PAD_X + extra) + inset
         return win._toolbar_min_width
+
+    @staticmethod
+    def _text_extent(text):
+        # Display-line count alone assumes a uniform font. Headings and embedded
+        # buttons can be taller and leave an otherwise unscrollable last line.
+        lines, pixels = text.count("1.0", "end", "displaylines", "ypixels")
+        return max(1, lines), pixels + 2 * POPUP_TEXT_PAD_Y
+
+    @staticmethod
+    def _popup_chrome_height(win):
+        badge = getattr(win, "_review_badge", None)
+        extra = badge.winfo_reqheight() if badge and badge.winfo_manager() else 0
+        return win._bar.winfo_reqheight() + extra
 
     def _size_popup(self, win, message):
         """Set the message and return the popup's exact (width, height) in px,
@@ -784,24 +840,34 @@ class PopupMixin:
         # the append path below is likewise already on-screen — hence the guard.)
         # Measure the fully populated toolbar before counting wrapped lines.
         req_w = max(text.winfo_reqwidth() + 2 * shell_pad, self._toolbar_width(win, mon_w))
-        if win.winfo_ismapped():
-            win.geometry(f"{req_w}x1000")
-        else:
+        if win._reading_width:
+            req_w = max(win._toolbar_min_width, min(win._reading_width, mon_w - 8))
+        if not win.winfo_ismapped():
             win.geometry(f"{req_w}x1000+-4000+-4000")
             win.deiconify()
+        elif not win._v2:
+            win.geometry(f"{req_w}x1000")
+        if win._v2:
+            win._fit_card_width(req_w)
+            # Request the full measurement area so the embedded Tk card actually
+            # relays its new width to Text before the first display-line count.
+            text.config(height=22)
         text.update_idletasks()
-        try:
-            true_lines = int(text.count("1.0", "end", "displaylines")[0])
-        except Exception:
-            true_lines = message.count("\n") + 1
-        true_lines = max(true_lines, 1)
+        true_lines, pixel_h = self._text_extent(text)
         max_lines = 22
+        bar_h = self._popup_chrome_height(win)
+        monitor_h = rect[3] - rect[1] if rect else win.winfo_screenheight()
+        available = max(1, monitor_h - bar_h - 2 * shell_pad - POPUP_BODY_PAD_BOTTOM - 8)
+        if win._v2 and rect:
+            max_lines = max(2, min(max_lines, (available - 2 * POPUP_TEXT_PAD_Y)
+                                   // (win._text_font.metrics("linespace") + 4)))
         display_lines = min(true_lines, max_lines)
         text.config(height=display_lines)
 
         # Show the scrollbar only when the content is taller than the popup.
-        if true_lines > max_lines:
-            win._scroll.pack(side="right", fill="y")
+        overflow = true_lines > max_lines or pixel_h > available
+        if overflow:
+            win._scroll.pack(side="right", fill="y", before=text)
             win._text.bind("<MouseWheel>", self._on_mousewheel)
             win._scroll_body.bind("<MouseWheel>", self._on_mousewheel)
         else:
@@ -809,15 +875,15 @@ class PopupMixin:
         text.update_idletasks()
 
         w = req_w
-        if true_lines > max_lines:
+        if overflow and not win._reading_width:
             w += win._scroll.winfo_reqwidth()
-        bar_h = win._bar.winfo_reqheight() if getattr(win, "_bar", None) else 26
         # The body frame is packed with pady=(0, POPUP_BODY_PAD_BOTTOM); that
         # bottom gap lives inside the card but is NOT part of the Text's own
         # reqheight, so it must be added explicitly. Omitting it squeezed the
         # Text below its requested height and clipped the last line's descenders
         # (e.g. the "p" in "unmapped" showed only its top half).
-        h = text.winfo_reqheight() + bar_h + (shell_pad * 2) + POPUP_BODY_PAD_BOTTOM
+        body_h = min(available, text.winfo_reqheight()) if overflow else pixel_h
+        h = body_h + bar_h + (shell_pad * 2) + POPUP_BODY_PAD_BOTTOM
         # Final content already fits the text exactly; use the compact floor so a
         # short result hugs its text instead of being padded to the streaming
         # minimum.
@@ -902,20 +968,18 @@ class PopupMixin:
         text.update_idletasks()
         # The opening Y can change when a scrollbar becomes necessary. Reserve
         # its width in both layouts and measure at the actual stream width.
-        width = self._ss.fixed_w or (
+        width = self._ss.fixed_w or min(win._reading_width, mon_w - 8) or (
             text.winfo_reqwidth() + 2 * shell_pad + win._scroll.winfo_reqwidth())
         width = max(width, self._toolbar_width(win, mon_w))
         if not self._ss.fixed_w and win.winfo_x() <= -3000:
             win.geometry(f"{width}x{win.winfo_height()}+-4000+-4000")
+            if win._v2:
+                win._fit_card_width(width)
             text.update_idletasks()
         self._ss.fixed_w = width
-        try:
-            true_lines = int(text.count("1.0", "end", "displaylines")[0])
-        except Exception:
-            true_lines = message.count("\n") + 1
-        true_lines = max(true_lines, 1)
+        true_lines, pixel_h = self._text_extent(text)
 
-        bar_h = win._bar.winfo_reqheight() if getattr(win, "_bar", None) else 26
+        bar_h = self._popup_chrome_height(win)
 
         # Fix the anchor ONCE. Reserve room below it using the TALLER centred
         # card height so a long stream has space to grow into when the cursor is
@@ -962,8 +1026,9 @@ class PopupMixin:
         display_lines = min(true_lines, max_lines_by_height)
         text.config(height=display_lines)
 
-        if true_lines > max_lines_by_height:
-            win._scroll.pack(side="right", fill="y")
+        overflow = true_lines > max_lines_by_height or pixel_h > available_text_h
+        if overflow:
+            win._scroll.pack(side="right", fill="y", before=text)
             win._text.bind("<MouseWheel>", self._on_mousewheel)
             win._scroll_body.bind("<MouseWheel>", self._on_mousewheel)
         else:
@@ -978,8 +1043,8 @@ class PopupMixin:
         # Include the body frame's bottom pad (pady=(0, POPUP_BODY_PAD_BOTTOM)):
         # like _size_popup, this gap sits inside the card but outside the Text's
         # reqheight, so leaving it out clipped the final streamed line.
-        content_h = (text.winfo_reqheight() + bar_h + (shell_pad * 2)
-                     + POPUP_BODY_PAD_BOTTOM)
+        body_h = text.winfo_reqheight() if overflow else pixel_h
+        content_h = body_h + bar_h + (shell_pad * 2) + POPUP_BODY_PAD_BOTTOM
 
         # Opening floor is a few LINES of text (DPI-scaled via the live font),
         # NOT the tall centred-card height reserved above for positioning. The
@@ -990,7 +1055,7 @@ class PopupMixin:
         # put. The final frame runs the same path (grow-only lands exactly on
         # the final content height because content only ever appends).
         open_floor = (bar_h + (shell_pad * 2) + POPUP_BODY_PAD_BOTTOM
-                      + STREAM_OPEN_MIN_LINES * line_px)
+                      + (1 if win._reading_width else STREAM_OPEN_MIN_LINES) * line_px)
         h = max(content_h, min(open_floor, max_popup_h))
         if self._ss.max_h:
             h = max(h, self._ss.max_h)
@@ -1041,6 +1106,27 @@ class PopupMixin:
                 pass
             self.popup._text.yview_scroll(int(-event.delta / 120), "units")
         return "break"
+
+    @staticmethod
+    def _window_after(win, delay_ms, callback):
+        """Cancel presentation timers before Tk unregisters a closed window's commands."""
+        pending = getattr(win, "_window_jobs", None)
+        if pending is None:
+            pending = win._window_jobs = set()
+
+            def cancel(event):
+                if event.widget is win:
+                    while pending:
+                        win.after_cancel(pending.pop())
+
+            win.bind("<Destroy>", cancel, add="+")
+
+        def run():
+            pending.discard(token)
+            callback()
+
+        token = win.after(delay_ms, run)
+        pending.add(token)
 
     def _bring_to_front(self, win):
         """Raise a borderless window above other apps AND make it the true
@@ -1099,8 +1185,9 @@ class PopupMixin:
                 pass
 
         try:
-            win.after(90, _release_topmost)
-        except Exception:
+            self._window_after(win, 90, _release_topmost)
+        except tk.TclError as exc:
+            log_error("release_topmost", exc)
             _release_topmost()
 
     def _taskbar_photo(self, pixels):
@@ -1200,6 +1287,8 @@ class PopupMixin:
         """Build the shared opaque v2 shell."""
         pal = self._v2_palette()
         scale = self._ui_scale()
+        if radius == V2_CORNER_RADIUS:
+            radius = ccv2.scaled(12, scale)
         margin = ccv2.scaled(V2_HALO_PTS, scale)
         gb = ccv2.GradientBackground(pal, scale=scale)
         win._v2_gb = gb
@@ -1228,6 +1317,9 @@ class PopupMixin:
         card = tk.Frame(cv, bg=card_bg, bd=0, highlightthickness=0)
         item = cv.create_window(card_inset, card_inset, anchor="nw",
                                 window=card)
+        # The native Configure event may arrive after the offscreen measurement.
+        win._fit_card_width = lambda width: cv.itemconfigure(
+            item, width=max(1, width - 2 * card_inset))
         # The thin navy band around the card belongs to this canvas, not the
         # card, so the header/body drag bindings never covered it. Make the ring
         # a drag surface — but on a resizable window (the result popup) a press
@@ -1381,13 +1473,8 @@ class PopupMixin:
         scale = self._ui_scale()
         panel = ccv2.rgb_to_hex(ccv2.panel_match_color(pal, scale))
         sub = ccv2.rgb_to_hex(pal["sub"])
-        # A subtle border a touch lighter than the panel (hairline on navy).
-        if pal["is_dark"]:
-            border = ccv2.rgb_to_hex((44, 48, 92))
-            accent = ccv2.rgb_to_hex((161, 121, 255))   # brand violet
-        else:
-            border = ccv2.rgb_to_hex((214, 220, 240))
-            accent = ccv2.rgb_to_hex((124, 92, 246))
+        border = ccv2.rgb_to_hex(pal["rule"])
+        accent = ccv2.rgb_to_hex(pal["accent"])
         return {"panel": panel, "border": border, "hint": sub, "accent": accent}
 
     def _v2_window_theme(self):
@@ -1442,15 +1529,24 @@ class PopupMixin:
         })
         return t
 
+    def _v2_title_label(self, parent, title, *, bg, accent, scale, cache_tag, size=15):
+        """Keep the native text name and fallback when displaying gradient ink."""
+        image = self._v2_photo(
+            (cache_tag, title, size, round(scale, 2)),
+            lambda: ccv2.gradient_text(title, ccv2.load_font("bold", size, scale)))
+        label = tk.Label(parent, text=title, bg=bg, fg=accent, bd=0,
+                         highlightthickness=0,
+                         font=("Microsoft YaHei UI", -ccv2.scaled(size, scale), "bold"))
+        if image is not None:
+            label.configure(image=image)
+            label.image = image
+        return label
+
     def _v2_brand_header(self, bar, win, *, title, subtitle, bg, hint, accent,
-                         font, scale, cache_tag, on_drag_start=None):
-        """Fill an already-packed header ``bar`` with the shared v2 window
-        chrome: a brand tile, the tri-colour gradient title with a calm subtitle
-        stacked beneath it, and a ghost close button — then wire dragging. Used
-        by the history and settings v2 windows so their headers stay identical.
-        ``cache_tag`` namespaces the baked gradient-title image per window."""
+                         font, scale, cache_tag, on_drag_start=None, on_close=None):
+        """Shared draggable header, optional subtitle and close button."""
         drag_targets = [bar]
-        logo_img = self._v2_logo_image(30) or self._v2_badge_image(32)
+        logo_img = self._v2_logo_image(23) or self._v2_badge_image(23)
         if logo_img:
             logo_lbl = tk.Label(bar, image=logo_img, bg=bg, bd=0,
                                 highlightthickness=0)
@@ -1460,18 +1556,8 @@ class PopupMixin:
         heading = tk.Frame(bar, bg=bg, bd=0, highlightthickness=0)
         heading.pack(side="left", anchor="center")
         drag_targets.append(heading)
-        title_img = self._v2_photo(
-            (cache_tag, title, round(scale, 2)),
-            lambda: ccv2.gradient_text(
-                title, ccv2.load_font("bold", 15, scale)))
-        if title_img is not None:
-            title_lbl = tk.Label(
-                heading, image=title_img, text=title, bg=bg, bd=0,
-                highlightthickness=0)
-            title_lbl.image = title_img
-        else:
-            title_lbl = tk.Label(heading, text=title, bg=bg, fg=accent,
-                                 font=(font, 13, "bold"))
+        title_lbl = self._v2_title_label(
+            heading, title, bg=bg, accent=accent, scale=scale, cache_tag=cache_tag)
         title_lbl.pack(side="top", anchor="w")
         drag_targets.append(title_lbl)
         if subtitle:
@@ -1480,7 +1566,7 @@ class PopupMixin:
             sub_lbl.pack(side="top", anchor="w", pady=(2, 0))
             drag_targets.append(sub_lbl)
         close_btn = self._v2_ghost_button(
-            bar, lambda: win.destroy(), icon="close", danger=True,
+            bar, on_close or win.destroy, icon="close", danger=True,
             tooltip=i18n.get("settings.label.close"))
         close_btn.pack(side="right", anchor="n")
         self._make_draggable(
@@ -1535,8 +1621,7 @@ class PopupMixin:
         (caller falls back to the gradient badge)."""
         scale = self._ui_scale()
         s = max(12, ccv2.scaled(size_pt, scale)) if ccv2 else max(12, size_pt)
-        is_dark = self._v2_palette()["is_dark"]
-        path = ICON_PATH_DARK if is_dark else ICON_PATH_LIGHT
+        path = ICON_PATH_DARK if self._v2_palette()["is_dark"] else ICON_PATH_LIGHT
         if not os.path.exists(path):
             path = ICON_PATH
         key = ("v2logo", path, s)
@@ -1589,7 +1674,7 @@ class PopupMixin:
 
     def _v2_soft_button(self, parent, text, cmd, *, icon=None, caret=False,
                         tooltip=None, min_w=0, grad=False, danger=False,
-                        ghost=False, font_size=10, feedback=()):
+                        ghost=False, font_size=12, feedback=(), primary=False):
         """A soft translucent pill button (concept's 复制 / 操作 style) as a
         tk.Button whose image swaps normal<->hover. Exposes _chip_set(label) to
         re-bake the label (copy-feedback / processing text). Falls back to a
@@ -1597,8 +1682,8 @@ class PopupMixin:
         glyph in the label (e.g. i18n's "操作 ▾") is stripped and drawn as a real
         triangle, so it never renders as a tofu box in the baked image. ``min_w``
         (device px) floors the baked width so sibling pills match (操作/复制).
-        ``grad`` bakes a filled brand-gradient pill (the accented primary
-        action, e.g. 请喝咖啡); ``danger`` bakes a destructive error-colour pill."""
+        ``primary`` uses the brand gradient on a rounded rectangle. ``grad``
+        keeps the full pill shape used on About; ``danger`` marks a destructive action."""
         pal = self._v2_palette()
         scale = self._ui_scale()
         popup_bg = self._v2_tk_colors()["panel"]
@@ -1614,15 +1699,21 @@ class PopupMixin:
 
         def _bake(label, hover):
             lbl, has_caret = _clean(label)
+            glyph = icon
+            if icon == "more":
+                if label == i18n.get("result.actions"):
+                    lbl, has_caret = "", False
+                else:
+                    glyph = None
             font = ccv2.load_font("reg", font_size, scale) if lbl else None
             return self._v2_photo(
-                ("soft", lbl, icon, has_caret, hover, min_w, grad, danger,
+                ("soft", lbl, icon, has_caret, hover, min_w, grad, danger, primary,
                  ghost, font_size,
                  round(scale, 2)),
-                lambda: ccv2.soft_pill(text=lbl, icon=icon, font=font,
+                lambda: ccv2.soft_pill(text=lbl, icon=glyph, font=font,
                                        palette=pal, scale=scale, hover=hover,
                                        caret=has_caret, min_w=min_w, grad=grad,
-                                       danger=danger, ghost=ghost))
+                                       danger=danger, ghost=ghost, primary=primary))
 
         normal = _bake(text, False)
         hover = _bake(text, True)
@@ -1641,7 +1732,9 @@ class PopupMixin:
         b = tk.Button(parent, image=normal, text=text or "", command=_invoke,
                       bg=popup_bg,
                       activebackground=popup_bg, relief="flat", bd=0,
-                      highlightthickness=0, cursor="hand2")
+                      highlightthickness=1, highlightbackground=popup_bg,
+                      highlightcolor=ccv2.rgb_to_hex(pal["accent"]), takefocus=1,
+                      cursor="hand2")
         b.image = normal
         b._chip_normal = normal
         b._chip_hover = hover
@@ -1651,12 +1744,15 @@ class PopupMixin:
                 image = _bake(label, False)
                 if image is not None:
                     widths.append(image.width())
-            b._feedback_extra = max(widths) - normal.width()
+            b._feedback_width = max(widths)
         b.bind(
             "<Enter>",
             lambda e: b.config(image=b._chip_hover)
             if getattr(b, "_chip_enabled", True) else None)
         b.bind("<Leave>", lambda e: b.config(image=b._chip_normal))
+        b.bind("<FocusIn>", lambda e: b.config(image=b._chip_hover))
+        b.bind("<FocusOut>", lambda e: b.config(image=b._chip_normal))
+        b.bind("<Return>", lambda e: (b.invoke(), "break")[1])
         b._chip_enabled = True
         b._chip_ghost = ghost
         b._chip_font_size = font_size
@@ -1671,7 +1767,7 @@ class PopupMixin:
 
         def _set_enabled(enabled):
             b._chip_enabled = bool(enabled)
-            b.config(state="normal")
+            b.config(state="normal", takefocus=bool(enabled))
             if not enabled:
                 b.config(image=b._chip_normal)
         b._chip_set_enabled = _set_enabled
@@ -1705,7 +1801,10 @@ class PopupMixin:
         b = tk.Button(parent, image=normal, text=tooltip or "", command=cmd,
                       bg=popup_bg,
                       activebackground=popup_bg, relief="flat", bd=0,
-                      highlightthickness=0, cursor="hand2")
+                      highlightthickness=1, highlightbackground=popup_bg,
+                      highlightcolor=ccv2.rgb_to_hex(pal["accent"]), takefocus=1,
+                      cursor="hand2")
+        b.bind("<Return>", lambda e: (b.invoke(), "break")[1])
         b.image = normal
         b._chip_normal = normal
         b._chip_base = normal
@@ -2148,11 +2247,26 @@ class PopupMixin:
         self._mono_family_cache = fam
         return fam
 
+    @staticmethod
+    def _auto_text_scrollbar(text):
+        """Reserve scrollbar space only for overflowing, packed text views."""
+        bar = ttk.Scrollbar(text.master, orient="vertical", style="CC.Vertical.TScrollbar",
+                            command=text.yview, takefocus=0)
+
+        def scroll(first, last):
+            bar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                bar.pack_forget()
+            elif not bar.winfo_manager() and text.winfo_height() > 1:
+                bar.pack(side="right", fill="y", before=text)
+
+        text.configure(yscrollcommand=scroll)
+
     def _configure_rich_tags(self, text_widget):
         """Set up the tk.Text tags used by the markdown-lite renderer, coloured
         from the active theme. Heading fonts are only mildly larger so the
         dynamic-layout height math (which reads real reqheight) stays sane."""
-        t = self.theme
+        t = self._v2_window_theme() if self._v2_popup_on() else self.theme
         base = int(self.cfg[CFG.FONT_SIZE])
         ui = "Microsoft YaHei UI"
         mono = self._mono_family()
@@ -2168,6 +2282,11 @@ class PopupMixin:
         text_widget.tag_configure(
             "rich_pronunciation", font=(ui, base),
             foreground=t["popup_hint"], spacing1=2, spacing3=2)
+        text_widget.tag_configure(
+            "rich_sources_label", font=(ui, 9), foreground=t["popup_hint"], spacing1=6)
+        text_widget.tag_configure(
+            "rich_section", font=(ui, max(10, base - 1), "bold"),
+            foreground=t["accent"], spacing1=5, spacing3=5)
         text_widget.tag_configure(
             "rich_url", foreground=t["rich_url_fg"], underline=True)
         text_widget.tag_configure(
@@ -2192,6 +2311,14 @@ class PopupMixin:
 
     def _fill_text(self, text_widget, message):
         text_widget.config(state="normal")
+        document = getattr(text_widget, "_document", None)
+        if document is not None and document.raw == message:
+            clear_sections(text_widget)
+            text_widget.delete("1.0", "end")
+            text_widget._raw_message = message
+            render_document(self, text_widget, document, self._v2_window_theme())
+            text_widget.config(state="disabled")
+            return
         segments = None
         source_details = None
         if getattr(text_widget, "_rich", False):
@@ -2292,15 +2419,7 @@ class PopupMixin:
                     details = decode_source_details(chunk)
                     if not details:
                         continue
-                    labels = []
-                    for source in details:
-                        label = source["label"]
-                        if source["version"]:
-                            label += " " + source["version"]
-                        if label not in labels:
-                            labels.append(label)
-                    text_widget._source_copy_text = (
-                        "Sources / 来源: " + "; ".join(labels))
+                    text_widget._source_copy_text = source_caption(details)
                     text_bg = text_widget.cget("background")
                     if reusable_source_button is not None:
                         button = reusable_source_button
@@ -2309,7 +2428,8 @@ class PopupMixin:
                         button = tk.Button(text_widget)
                     button.configure(
                         text=i18n.get("result.sources_and_licenses"),
-                        bg=text_bg, fg=self.theme["popup_hint"],
+                        bg=text_bg, fg=self._v2_tk_colors()["accent"] if self._v2_popup_on()
+                        else self.theme["popup_hint"],
                         activebackground=text_bg,
                         activeforeground=self.theme["accent"],
                         relief="flat", bd=0, highlightthickness=0,
@@ -2344,6 +2464,12 @@ class PopupMixin:
                     text_widget.window_create(
                         "end", window=button, align="center")
                     text_widget._rich_badges.append(button)
+                elif tag == "rich_h3" and chunk == i18n.get("result.ai_supplement") and source_details:
+                    rule = tk.Frame(text_widget, height=1, width=max(12, round(22 * self._ui_scale())),
+                                    bg=self.theme["popup_hint"], bd=0)
+                    text_widget.window_create("end", window=rule, align="center", padx=5)
+                    text_widget._rich_badges.append(rule)
+                    text_widget.insert("end", chunk, "rich_section")
                 elif tag:
                     text_widget.insert("end", chunk, tag)
                 else:
@@ -2360,6 +2486,10 @@ class PopupMixin:
     def _copy_result(self):
         if self.popup and getattr(self.popup, "_text", None):
             text_widget = self.popup._text
+            document = getattr(self.popup, "_document", None)
+            if document is not None:
+                self._copy_card_text(self.popup, document.text)
+                return
             expanded = getattr(
                 text_widget, "_dictionary_expanded_text", "")
             if expanded:
@@ -2388,23 +2518,7 @@ class PopupMixin:
                 text_widget, "_source_copy_text", "")
             if source_text:
                 content = content.rstrip() + "\n\n" + source_text
-            setter = getattr(self.popup, "_copy_set", None)
-            if setter is None:
-                setter = lambda label: self.popup._copy_btn.config(text=label)
-            if self._copy_text_content(content):
-                setter(i18n.get("result.copied"))
-                self.popup.after(
-                    1200,
-                    lambda: self.popup and getattr(self.popup, "_copy_set",
-                        lambda l: self.popup._copy_btn.config(text=l))(
-                            i18n.get("result.copy")))
-            else:
-                setter(i18n.get("result.copy_failed"))
-                self.popup.after(
-                    1200,
-                    lambda: self.popup and getattr(self.popup, "_copy_set",
-                        lambda l: self.popup._copy_btn.config(text=l))(
-                            i18n.get("result.copy")))
+            self._copy_card_text(self.popup, content)
 
     def _show_dictionary_sources_menu(self, anchor, details):
         existing = getattr(anchor, "_sources_card", None)
@@ -2694,6 +2808,11 @@ class PopupMixin:
 
     def _reveal_rounded_window(self, win, w, h, x, y):
         self._apply_taskbar_identity(win)
+        # The canvas can still report Tk's initial 200x200 size during both
+        # idle-only passes. Size its embedded card for the first visible frame.
+        if getattr(win, "_v2", False):
+            win._round_canvas.configure(width=w, height=h)
+            self._record_v2_size(win, w, h)
         # Map and paint the rounded card OFF-SCREEN first, then move on-screen
         # in a single painted step. Deiconifying at the final position before
         # the canvas is drawn leaks one unpainted colour-key (near-black) frame

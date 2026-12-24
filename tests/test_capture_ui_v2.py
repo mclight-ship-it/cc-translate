@@ -44,7 +44,7 @@ class TestCaptureUiV2(unittest.TestCase):
         calls = []
         i18n = SimpleNamespace(
             get=lambda key: {
-                "result.title": "Translation",
+                "result.auto": "Auto translate",
                 "error.title": "Error",
             }[key],
             get_language=lambda: "en_US",
@@ -57,7 +57,8 @@ class TestCaptureUiV2(unittest.TestCase):
         )
         capture._build_surface(tr, app, "result")
         capture._build_surface(tr, app, "error")
-        self.assertEqual(calls[0][1]["title"], "Translation")
+        self.assertEqual(calls[0][1]["title"], "Auto translate")
+        self.assertTrue(calls[0][1]["result_actions"])
         self.assertEqual(calls[1][1]["title"], "Error")
         self.assertTrue(calls[1][0].startswith("Unable to connect"))
 

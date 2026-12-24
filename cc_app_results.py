@@ -22,8 +22,9 @@ import tkinter as tk
 
 import pyperclip
 import i18n
+from win32util import get_monitor_rect
 from cc_core import (
-    DIRECTION_MODES, LANGUAGES,
+    CFG, DIRECTION_MODES, LANGUAGES,
     SYSTEM_SUFFIX, DICTIONARY_SUPPLEMENT_PROMPT,
     DICTIONARY_SUPPLEMENT_REVISION, CODE_EXPLAIN_APPEND_PROMPT,
     RESULT_ACTION_PROMPTS,
@@ -31,6 +32,10 @@ from cc_core import (
 )
 from cc_dictionary_cache import DictionaryAiCacheError
 from cc_dictionary_format import format_dictionary_result
+from cc_result_content import ResultBlock, ResultDocument
+from cc_app_sections import bind_copy_menu
+from cc_app_lookup import WordLookup
+from cc_app_review import prepare_review, ReviewPanel
 
 
 def _dictionary_supplement_payload(src, base):
@@ -46,18 +51,58 @@ except Exception:
 
 
 class ResultActionsMixin:
-    def _add_result_controls(self, win, ok):
+    def _prepare_result_content(self, win, message, document=None):
+        """Attach copy scopes once per completed translation, never per stream delta."""
+        if (getattr(win, "_v2", False) is not True or
+                getattr(self, "_last_class", "text") == "code" or
+                getattr(self, "_last_dictionary_local", False) or
+                (win._source_text and is_single_word(win._source_text))):
+            return
+        if document is None:
+            document = ResultDocument.from_response(message, summarized=win._summarized)
+        if not getattr(win, "_document", None):
+            bind_copy_menu(win._text, lambda content: self._copy_card_text(win, content))
+            win._text.configure(takefocus=1)
+            prepare_review(self, win, document)
+        win._document = win._text._document = document
+        win._primary_result = document.primary.text
+        label = i18n.get("result.copy_all" if document.multiple else "result.copy")
+        win._copy_label = label
+        if win._copy_btn.cget("text") != label:
+            if win._copy_set:
+                win._copy_set(label)
+            else:
+                win._copy_btn.configure(text=label)
+
+    def _copy_card_text(self, win, content):
+        if self.popup is not win or not content:
+            return
+        key = "result.copied" if self._copy_text_content(content) else "result.copy_failed"
+        self._flash_popup_button("_copy_btn", i18n.get(key), i18n.get("result.copy"))
+
+    def _add_result_controls(self, win, ok, *, pending=False):
         self._maybe_add_explain_button(win)
         if ok:
             self._maybe_add_as_text_button(win)
             self._maybe_add_ai_dictionary_button(win)
             self._maybe_add_result_actions_button(win)
+            if pending or getattr(win, "_awaiting_final", False):
+                win._awaiting_final = pending
+                for attr in ("_copy_btn", "_actions_btn", "_explain_btn",
+                             "_as_text_btn", "_ai_dictionary_btn"):
+                    button = getattr(win, attr, None)
+                    if button is not None:
+                        button.config(state="disabled" if pending else "normal",
+                                      takefocus=not pending, cursor="arrow" if pending else "hand2")
 
     def _set_result_actions_busy(self, win, busy):
         """Update both legacy text buttons and v2 image-backed action chips."""
         btn = getattr(win, "_actions_btn", None) if win else None
         if btn is None:
             return
+        if busy and getattr(win, "_action_error", None) is not None:
+            win._action_error.destroy()
+            win._action_error = None
         label = i18n.get("result.processing" if busy else "result.actions")
         try:
             chip_set = getattr(btn, "_chip_set", None)
@@ -72,8 +117,24 @@ class ResultActionsMixin:
                     text=label,
                     state="disabled" if busy else "normal",
                     cursor="watch" if busy else "hand2")
-        except Exception:
-            pass
+        except tk.TclError as exc:
+            log_error("result_action_state", exc)
+
+    def _show_action_error(self, win):
+        if win is not self.popup or not getattr(win, "_v2", False):
+            return
+        if getattr(win, "_action_error", None) is not None:
+            return
+        t = self._v2_window_theme()
+        notice = tk.Button(
+            win._bar, text=i18n.get("result.action_failed"),
+            command=self.open_diagnostics, cursor="hand2", relief="flat",
+            bd=0, bg=t["bg"], fg=t["status_err"], activebackground=t["list_bg"],
+            activeforeground=t["status_err"], font=("Microsoft YaHei UI", 9),
+            wraplength=max(100, win.winfo_width() - 60), justify="left", anchor="w")
+        notice.pack(fill="x", padx=16, pady=(0, 6))
+        win._action_error = notice
+        self._set_popup_text(win._text._raw_message, resize=True, append=True)
 
     def _maybe_add_explain_button(self, win):
         """For a mixed prose+code selection, add a one-shot '解释代码' button to
@@ -316,10 +377,10 @@ class ResultActionsMixin:
         if bar is None or mk is None:
             return
         try:
-            items = self._build_result_action_items()
-            win._actions_items = items
             win_v2 = bool(getattr(win, "_v2", False)) and ccv2 is not None
             if not win_v2:
+                items = self._build_result_action_items()
+                win._actions_items = items
                 t = self.theme
                 menu = tk.Menu(
                     win, tearoff=0,
@@ -334,37 +395,247 @@ class ResultActionsMixin:
                         menu.add_command(label=label, command=cmd)
                 win._actions_menu = menu
             btn = mk(i18n.get("result.actions"), lambda: self._show_result_actions_menu(win))
-            btn.pack(side="right", padx=(0, 4))
+            if win_v2:
+                btn.pack(side="right", before=win._copy_btn, padx=(0, 4))
+                win.bind("<Alt-Down>", lambda _e: (
+                    btn.invoke() if not getattr(win, "_comparison", None) else "break"))
+            else:
+                btn.pack(side="right", padx=(0, 4))
             win._actions_btn = btn
             win._has_actions_btn = True
-        except Exception:
-            pass
+        except tk.TclError as exc:
+            log_error("result_actions", exc)
 
-    def _build_result_action_items(self):
-        """The post-result action menu contents as a list of
-        ``(kind, label, command)`` tuples (``kind`` is 'cmd' or 'sep'). Shared by
-        the legacy native tk.Menu and the v2 custom dropdown so both stay in
-        sync: alternate-language retranslation, bilingual copy, and one-click
-        rewrites (concise / formal / summary)."""
+    def _language_items(self):
+        return {
+            code: ("cmd", i18n.get("result.retranslate_to").format(
+                language=self._language_display_name(code, *names)),
+                lambda c=code: self._retranslate_to(c))
+            for code, names in LANGUAGES.items()
+        }
+
+    def _build_result_action_items(self, win=None):
+        """Legacy keeps a flat native menu. V2 uses a separate language page."""
         items = []
         if self._last_input:
-            for code, (zh_name, en_name) in LANGUAGES.items():
-                lang_name = self._language_display_name(code, zh_name, en_name)
-                items.append((
-                    "cmd",
-                    i18n.get("result.retranslate_to").format(language=lang_name),
-                    (lambda c=code: self._retranslate_to(c))))
+            languages = self._language_items()
+            if win is None:
+                items.extend(languages.values())
+                items.append(("sep", None, None))
+            else:
+                items.append(("cmd", i18n.get("result.compare"),
+                              lambda: self._open_comparison(win)))
+            document = getattr(win, "_document", None)
+            multiple = document and document.multiple
+            primary = multiple and document.primary.role == "translation"
+            items.append(("cmd", i18n.get("result.bilingual_main" if primary
+                                          else "result.copy_bilingual"),
+                          self._copy_bilingual_result))
+            if multiple:
+                items.append(("cmd", i18n.get("result.bilingual_all"),
+                              lambda: self._copy_bilingual_result(include_all=True)))
             items.append(("sep", None, None))
-            items.append((
-                "cmd", i18n.get("result.copy_bilingual"),
-                self._copy_bilingual_result))
-            items.append(("sep", None, None))
+            if win is not None:
+                recent = getattr(self, "_recent_retranslation", None)
+                if recent in languages:
+                    items.append(languages[recent])
+                items.append(("languages", i18n.get("result.more_languages"), None))
+                items.append(("sep", None, None))
         for mode in ("concise", "formal", "summary"):
             label_key = RESULT_ACTION_PROMPTS[mode][0]
             items.append((
                 "cmd", i18n.get(label_key),
                 (lambda m=mode: self._transform_result(m))))
         return items
+
+    def _open_comparison(self, win):
+        """Expand the same card without starting a job or touching its Text widget."""
+        if win is not self.popup or not win._source_text or getattr(win, "_comparison", None):
+            return
+        source = win._source_text
+        result = self._result_primary_text(win)
+        document = getattr(win, "_document", None)
+        unknown = document and document.primary.role == "unstructured"
+        t = self._v2_window_theme()
+        scale = self._ui_scale()
+        pad = round(16 * scale)
+        x, y = self._window_xy(win)
+        rect = get_monitor_rect((x, y))
+        mw, mh = ((rect[2] - rect[0], rect[3] - rect[1]) if rect else
+                  (win.winfo_screenwidth(), win.winfo_screenheight()))
+        w = min(mw - 12, round(760 * scale))
+        stacked = w < round(640 * scale)
+        short = len(source) < 100 and len(result) < 100
+        height = round((448 if stacked else 376) * scale)
+        if short:
+            # A short paragraph can still wrap to several lines, especially
+            # with a larger reading font. Reserve four lines per pane.
+            line_h = win._text_font.metrics("linespace") + round(3 * scale)
+            height = min(height, round((216 if stacked else 156) * scale)
+                         + (8 if stacked else 4) * line_h)
+        issues = getattr(win, "_issues", ())
+        note = getattr(win, "_review_note", "")
+        if issues or note:
+            height += round((80 if issues else 34) * scale)
+        h = min(mh - 16, max(win.winfo_height(), height))
+        nx, ny = self._clamp_to_monitor(x, y, w, h, ref=(x, y))
+        win._comparison_geometry = (win.winfo_width(), win.winfo_height(), x, y, nx, ny)
+        win._v2_resizable = False
+        panel = win._comparison = tk.Frame(win._bar.master, bg=t["bg"])
+        panel.place(x=0, y=0, relwidth=1, relheight=1)
+        header = tk.Frame(panel, bg=t["bg"])
+        header.pack(fill="x", padx=pad, pady=(8, 6))
+        logo = self._v2_logo_image(20)
+        if logo:
+            tk.Label(header, image=logo, bg=t["bg"], bd=0).pack(side="left", padx=(0, 8))
+        title = self._v2_title_label(
+            header, i18n.get("result.compare"), bg=t["bg"], accent=t["accent"],
+            scale=scale, cache_tag="compare")
+        title.pack(side="left")
+        self._make_draggable((header, title), win)
+        dismiss = self._v2_ghost_button(
+            header, lambda: self._user_close_popup(win), icon="close", danger=True,
+            tooltip=i18n.get("settings.label.close"))
+        dismiss.pack(side="right")
+        close = self._v2_soft_button(
+            header, i18n.get("result.collapse"), lambda: self._close_comparison(win),
+            ghost=True, tooltip="Esc")
+        close.pack(side="right")
+        tk.Frame(panel, bg=t["popup_border"], height=1).pack(fill="x", padx=pad)
+        footer = tk.Frame(panel, bg=t["bg"])
+        footer.pack(side="bottom", fill="x", padx=pad, pady=(6, 12))
+        slot = tk.Frame(panel, bg=t["bg"], height=1)
+        slot.pack(side="bottom", fill="x", padx=pad)
+        columns = tk.Frame(panel, bg=t["bg"])
+        columns.pack(fill="both", expand=True, padx=pad, pady=pad // 2)
+        source_label = i18n.partial_label(i18n.get("result.source_label"), source,
+                                          win._original_length)
+        readers = []
+        headings = []
+        target_label = i18n.get("result.output_label" if unknown else "result.title")
+        for index, (label, content) in enumerate(((source_label, source), (target_label, result))):
+            row, col = (index, 0) if stacked else (0, index)
+            columns.rowconfigure(row, weight=1, uniform="rows")
+            columns.columnconfigure(col, weight=1, uniform="columns")
+            pane = tk.Frame(columns, bg=t["bg"])
+            pane.grid(row=row, column=col, sticky="nsew",
+                      padx=(pad if col else 0, 0), pady=(pad if row else 0, 0))
+            heading = tk.Frame(pane, bg=t["bg"])
+            heading.pack(fill="x", pady=(0, 4))
+            headings.append(heading)
+            tk.Label(heading, text=label, anchor="w", bg=t["bg"], fg=t["accent"],
+                     font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+            text = tk.Text(pane, wrap="word", width=1, height=1, relief="flat",
+                           bg=t["bg"], fg=t["fg"] if index else t["popup_hint"],
+                           font=("Microsoft YaHei UI", self.cfg[CFG.FONT_SIZE]),
+                           spacing2=round(3 * scale), highlightthickness=1, bd=0,
+                           highlightcolor=t["accent"], highlightbackground=t["bg"], takefocus=1,
+                           selectbackground=t["sel_bg"], selectforeground=t["fg"],
+                           exportselection=False)
+            readers.append(text)
+            text.pack(fill="both", expand=True)
+            text.insert("1.0", content)
+            text.config(state="disabled")
+            self._auto_text_scrollbar(text)
+
+        def copy(button, content):
+            label = button._copy_label
+            key = "result.copied" if self._copy_text_content(content) else "result.copy_failed"
+            set_label = getattr(button, "_chip_set", None) or (
+                lambda value: button.configure(text=value))
+            set_label(i18n.get(key))
+            if getattr(button, "_reset", None):
+                self.root.after_cancel(button._reset)
+
+            def restore():
+                button._reset = None
+                if self.popup is win and button.winfo_exists():
+                    set_label(label)
+
+            button._reset = self.root.after(1200, restore)
+
+        def add_copy(key, content, primary):
+            label = i18n.get(key)
+            button = self._v2_soft_button(
+                footer, label, lambda: copy(button, content), primary=primary, ghost=not primary)
+            button._copy_label = label
+            button.pack(side="right", padx=(8, 0))
+            return button
+
+        copy_key = "history.copy_result" if unknown else "result.copy_translation"
+        panel._translation = add_copy(copy_key, result, True)
+        panel._bilingual = add_copy("result.copy_bilingual",
+                                    self._bilingual_text(source, result, win._original_length), False)
+        panel._source, panel._target = readers
+        panel._review = (ReviewPanel(self, win, panel, slot, t, w - 2 * pad)
+                         if issues or note else None)
+        lookup = panel._lookup = WordLookup(
+            self, win, panel, readers[0], headings[0], slot, t, scale, stacked, mh - 16)
+        for index, reader in enumerate(readers):
+            value = result if index else source
+            block = (document.primary if index and document else
+                     ResultBlock("plain", "", ((value, None),)))
+            reader._paragraphs = [(1, block)]
+            bind_copy_menu(reader, lambda value: copy(panel._translation, value),
+                           lookup=None if index else lookup.button)
+
+        # The original toolbar stays mapped under the comparison. Do not let
+        # Tab activate an invisible button behind the reader.
+        focus_order = [close, readers[0], lookup.button, readers[1]]
+        if panel._review:
+            focus_order.extend(panel._review.controls)
+        last = [panel._translation, panel._bilingual, dismiss]
+
+        def cycle_focus(event):
+            visible = [w for w in (*focus_order, *lookup.controls, *last) if w.winfo_ismapped() and
+                       (isinstance(w, tk.Text) or str(w.cget("state")) != "disabled")]
+            if event.widget not in visible:
+                close.focus_set()
+                return "break"
+            index = visible.index(event.widget)
+            offset = -1 if event.state & 1 else 1
+            visible[(index + offset) % len(visible)].focus_set()
+            return "break"
+
+        def bind_focus(widgets):
+            for widget in widgets:
+                widget.bind("<Tab>", cycle_focus)
+                widget.bind("<Shift-Tab>", cycle_focus)
+
+        panel._bind_focus = bind_focus
+        bind_focus(focus_order + last)
+        self._record_v2_size(win, w, h)
+        win.geometry(f"{w}x{h}+{nx}+{ny}")
+        self._remember_window_xy(win, nx, ny)
+        self._apply_window_rounding(win)
+        panel.lift()
+        panel.update_idletasks()
+        if issues:
+            panel._review.show()
+        close.focus_force()
+
+    def _close_comparison(self, win):
+        panel = getattr(win, "_comparison", None)
+        if not panel or win is not self.popup:
+            return
+        if panel._lookup.word:
+            panel._lookup.close()
+        for button in (panel._translation, panel._bilingual):
+            if getattr(button, "_reset", None):
+                self.root.after_cancel(button._reset)
+        w, h, ox, oy, nx, ny = win._comparison_geometry
+        x, y = self._window_xy(win)
+        if (x, y) == (nx, ny):
+            x, y = ox, oy
+        x, y = self._clamp_to_monitor(x, y, w, h, ref=(x, y))
+        panel.destroy()
+        win._comparison = None
+        win._v2_resizable = True
+        self._record_v2_size(win, w, h)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        self._remember_window_xy(win, x, y)
+        self._apply_window_rounding(win)
+        win._actions_btn.focus_set()
 
     def _show_result_actions_menu(self, win):
         # v2 gets a modern rounded dropdown; legacy keeps the native tk.Menu.
@@ -403,8 +674,7 @@ class ResultActionsMixin:
                 pass
             self._v2_actions_menu_win = None
             return
-        items = getattr(win, "_actions_items", None) or \
-            self._build_result_action_items()
+        items = self._build_result_action_items(win)
         if not items:
             return
 
@@ -414,9 +684,7 @@ class ResultActionsMixin:
         panel = colors["panel"]
         sep_col = colors["border"]
         fg = ccv2.rgb_to_hex(pal["fg"])
-        sub = colors["hint"]
-        hover_bg = (ccv2.rgb_to_hex((46, 51, 96)) if pal["is_dark"]
-                    else ccv2.rgb_to_hex((228, 232, 246)))
+        hover_bg = ccv2.rgb_to_hex(pal["menu_hover"])
 
         menu = tk.Toplevel(win)
         menu.withdraw()
@@ -425,15 +693,13 @@ class ResultActionsMixin:
         menu._v2_resizable = False
         self._v2_actions_menu_win = menu
 
-        def _close():
-            try:
-                menu.destroy()
-            finally:
-                if getattr(self, "_v2_actions_menu_win", None) is menu:
-                    self._v2_actions_menu_win = None
+        def _close(restore=True):
+            menu.destroy()
+            if restore and self.popup is win and btn.winfo_exists():
+                btn.focus_force()
 
         def _on_destroy(_e=None):
-            if getattr(self, "_v2_actions_menu_win", None) is menu:
+            if _e.widget is menu and getattr(self, "_v2_actions_menu_win", None) is menu:
                 self._v2_actions_menu_win = None
         menu.bind("<Destroy>", _on_destroy, add="+")
 
@@ -446,65 +712,89 @@ class ResultActionsMixin:
 
         ipadx = ccv2.scaled(12, scale)
         ipady = ccv2.scaled(6, scale)
-        for kind, label, cmd in items:
-            if kind == "sep":
-                tk.Frame(inner, bg=sep_col, height=1, bd=0,
-                         highlightthickness=0).pack(
-                             fill="x", padx=ccv2.scaled(10, scale),
-                             pady=ccv2.scaled(4, scale))
-                continue
-            it = tk.Label(inner, text=label, bg=panel, fg=fg, anchor="w",
-                          font=FONT, padx=ipadx, pady=ipady, cursor="hand2",
-                          bd=0, highlightthickness=0)
-            it.pack(fill="x")
-            it.bind("<Enter>", lambda e, w=it: w.config(bg=hover_bg))
-            it.bind("<Leave>", lambda e, w=it: w.config(bg=panel))
-            it.bind("<Button-1>",
-                    lambda e, c=cmd: (_close(), c() if c else None))
+        rows = []
+        active = 0
+        languages = False
 
-        menu.update_idletasks()
-        card.update_idletasks()
-        ci = int(getattr(menu, "_card_inset", radius))
-        w = card.winfo_reqwidth() + 2 * ci
-        h = card.winfo_reqheight() + 2 * ci
+        def select(index):
+            nonlocal active
+            active = index % len(rows)
+            for i, (row, _, _) in enumerate(rows):
+                row.config(bg=hover_bg if i == active else panel)
+            return "break"
 
-        gap = ccv2.scaled(6, scale)
-        x = btn.winfo_rootx()
-        y = btn.winfo_rooty() + btn.winfo_height() + gap
-        x, y = self._clamp_to_monitor(x, y, w, h, ref=(x, y))
+        def invoke(index):
+            _, kind, cmd = rows[index]
+            if kind in ("languages", "back"):
+                render(kind == "languages")
+            else:
+                _close()
+                if self.popup is win:
+                    cmd()
+            return "break"
 
-        self._record_v2_size(menu, w, h)
-        menu.geometry(f"{w}x{h}+{x}+{y}")
+        def render(language_page):
+            nonlocal languages
+            languages = language_page
+            for item in inner.winfo_children():
+                item.destroy()
+            rows.clear()
+            choices = ([("back", "‹  " + i18n.get("result.back"), None),
+                        ("sep", None, None), *self._language_items().values()]
+                       if languages else items)
+            for kind, label, cmd in choices:
+                if kind == "sep":
+                    tk.Frame(inner, bg=sep_col, height=1).pack(
+                        fill="x", padx=ipadx, pady=ccv2.scaled(4, scale))
+                    continue
+                if kind == "languages":
+                    label += "    ›"
+                row = tk.Label(inner, text=label, bg=panel, fg=fg, anchor="w",
+                               font=FONT, padx=ipadx, pady=ipady, cursor="hand2",
+                               bd=0, highlightthickness=0)
+                index = len(rows)
+                rows.append((row, kind, cmd))
+                row.pack(fill="x")
+                row.bind("<Motion>", lambda e, i=index: select(i))
+                row.bind("<Button-1>", lambda e, i=index: invoke(i))
+            select(1 if languages else 0)
+            menu.update_idletasks()
+            ci = int(getattr(menu, "_card_inset", radius))
+            w = max(card.winfo_reqwidth() + 2 * ci, round(188 * scale))
+            h = card.winfo_reqheight() + 2 * ci
+            x = btn.winfo_rootx() + btn.winfo_width() - w
+            y = btn.winfo_rooty() + btn.winfo_height() + round(6 * scale)
+            x, y = self._clamp_to_monitor(x, y, w, h, ref=(btn.winfo_rootx(), btn.winfo_rooty()))
+            self._record_v2_size(menu, w, h)
+            menu.geometry(f"{w}x{h}+{x}+{y}")
+            menu.update_idletasks()
+            menu._round_redraw()
+            return "break"
+
+        render(False)
         menu.deiconify()
         menu.update_idletasks()
-        try:
-            menu._round_redraw()
-        except Exception:
-            pass
-        try:
-            menu.attributes("-topmost", True)
-        except Exception:
-            pass
+        menu._round_redraw()
+        menu.attributes("-topmost", True)
         menu.lift()
         menu.focus_force()
-
-        # Arm outside-dismiss only after construction so the initial focus
-        # settling doesn't immediately close the menu.
-        menu._armed = False
-
-        def _arm():
-            menu._armed = True
-        menu.after(180, _arm)
-        menu.bind("<Escape>", lambda e: _close())
-        menu.bind(
-            "<FocusOut>",
-            lambda e: _close() if getattr(menu, "_armed", False) else None)
+        menu.bind("<Up>", lambda e: select(active - 1))
+        menu.bind("<Down>", lambda e: select(active + 1))
+        menu.bind("<Home>", lambda e: select(0))
+        menu.bind("<End>", lambda e: select(-1))
+        menu.bind("<Right>", lambda e: render(True) if rows[active][1] == "languages" else "break")
+        menu.bind("<Left>", lambda e: render(False) if languages else "break")
+        menu.bind("<Return>", lambda e: invoke(active))
+        menu.bind("<space>", lambda e: invoke(active))
+        menu.bind("<Escape>", lambda e: render(False) if languages else _close())
+        menu.bind("<FocusOut>", lambda e: _close(False) if e.widget is menu else None)
 
     def _retranslate_to(self, code):
         src = self._last_input
         prompt = DIRECTION_MODES.get(f"to_{code}")
         if not src or not prompt:
             return
+        self._recent_retranslation = code
         names = LANGUAGES.get(code, (code, code))
         label = i18n.get("result.retranslate_to").format(
             language=self._language_display_name(code, names[0], names[1]))
@@ -544,10 +834,15 @@ class ResultActionsMixin:
                 self._append_result_section(label, result)
             else:
                 self._append_result_section(label, result, win)
+        else:
+            self._show_action_error(win)
         self._set_result_actions_busy(win, False)
 
     def _current_popup_text(self):
         if self.popup and getattr(self.popup, "_text", None):
+            document = getattr(self.popup, "_document", None)
+            if isinstance(document, ResultDocument):
+                return document.text
             return self.popup._text.get("1.0", "end-1c")
         return ""
 
@@ -582,9 +877,15 @@ class ResultActionsMixin:
         # Snapshot the primary result before mutating the visible text so later
         # rewrites still transform the original translation.
         self._result_primary_text(win)
-        base = self._current_popup_text()
         divider = i18n.get("result.section_divider").format(label=label)
-        combined = base + divider + (addition or "")
+        document = getattr(win, "_document", None)
+        if isinstance(document, ResultDocument):
+            document = document.append(label, addition or "", divider)
+            combined = document.raw
+            self._prepare_result_content(win, combined, document)
+        else:
+            base = getattr(win._text, "_raw_message", None) or self._current_popup_text()
+            combined = base + divider + (addition or "")
         if getattr(win._text, "_rich", False):
             win._text._rich_highlight = True
         self._set_popup_text(combined, resize=True, append=True)
@@ -603,30 +904,36 @@ class ResultActionsMixin:
         btn = getattr(win, attr, None) if win else None
         if btn is None:
             return
-        try:
-            btn.config(text=busy_text)
-            win.after(delay, lambda: (
-                self.popup and getattr(self.popup, attr, None)
-                and getattr(self.popup, attr).config(text=reset_text)))
-        except Exception:
-            pass
+        show = getattr(btn, "_chip_set", None) or (lambda label: btn.config(text=label))
+        show(busy_text)
+        token = getattr(btn, "_feedback_job", None)
+        if token:
+            self.root.after_cancel(token)
 
-    def _copy_bilingual_result(self):
-        result = self._current_popup_text()
-        if not result:
+        def reset():
+            btn._feedback_job = None
+            if self.popup is win and btn.winfo_exists():
+                show(getattr(win, "_copy_label", reset_text) if attr == "_copy_btn" else reset_text)
+
+        btn._feedback_job = self.root.after(delay, reset)
+
+    @staticmethod
+    def _bilingual_text(source, result, original_length=None, *, include_all=False):
+        if not source:
+            return result
+        label = i18n.partial_label(i18n.get("result.source_label"), source, original_length)
+        target = i18n.get("result.all_results" if include_all else "result.output_label")
+        return f"{label}:\n{source}\n\n{target}:\n{result}"
+
+    def _copy_bilingual_result(self, *, include_all=False):
+        win = self.popup
+        if win is None:
             return
-        if self._last_input:
-            source_label = i18n.partial_label(
-                i18n.get("result.source_label"), self._last_input,
-                getattr(self, "_original_length", None))
-            content = (
-                f"{source_label}:\n{self._last_input}\n\n"
-                f"{i18n.get('result.output_label')}:\n{result}"
-            )
-        else:
-            content = result
-        if self._copy_text_content(content):
-            self._flash_popup_button("_actions_btn", i18n.get("result.copied"), i18n.get("result.actions"))
+        result = self._current_popup_text() if include_all else self._result_primary_text(win)
+        if result:
+            self._copy_card_text(win, self._bilingual_text(
+                getattr(win, "_source_text", self._last_input), result,
+                getattr(win, "_original_length", None), include_all=include_all))
 
     def _transform_result(self, mode):
         item = RESULT_ACTION_PROMPTS.get(mode)
@@ -674,6 +981,8 @@ class ResultActionsMixin:
                 self._append_result_section(label, result)
             else:
                 self._append_result_section(label, result, win)
+        else:
+            self._show_action_error(win)
         self._set_result_actions_busy(win, False)
 
     def _explain_code_in_result(self):
@@ -691,7 +1000,7 @@ class ResultActionsMixin:
             except Exception:
                 pass
         self._result_primary_text(win)
-        base = win._text.get("1.0", "end-1c")
+        base = getattr(win._text, "_raw_message", None) or win._text.get("1.0", "end-1c")
         src = self._last_input or base
         selection = self._provider_selection()
         snapshot = self._request_snapshot(
@@ -729,18 +1038,9 @@ class ResultActionsMixin:
                                cursor="hand2")
                 except Exception:
                     pass
-            explanation = explanation or i18n.get("result.explain_failed")
+            self._show_action_error(win)
             return
-        self._result_primary_text(win)
-        divider = i18n.get("result.explain_divider")
-        combined = base + divider + explanation
-        # Final frame: highlight code blocks in the combined result.
-        if getattr(win._text, "_rich", False):
-            win._text._rich_highlight = True
-        # _set_popup_text branches on layout: centred refits, dynamic resizes.
-        # append=True keeps the reader's scroll position (grow downward, no jump).
-        self._set_popup_text(combined, resize=True, append=True)
-        self._remember_result(True, self._result_title(True), combined)
+        self._append_result_section(i18n.get("result.title_code"), explanation, win)
         if btn is not None:
             try:
                 btn.config(text=i18n.get("result.explained"), state="disabled",

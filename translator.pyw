@@ -63,6 +63,7 @@ from cc_dictionary_cache import DictionaryAiCache
 from cc_dictionary_format import FORMATTER_VERSION, format_dictionary_result
 from cc_dictionary_metrics import DictionaryMetrics
 from cc_result_rules import history_kind, local_cache_signature, provider_cache_signature
+from cc_result_content import ResultDocument
 from cc_summary import (
     STREAM_MIN_CHARS, SUMMARY_MIN_CHARS, SUMMARY_HEADINGS,
     is_summarizable_prose, summary_headings, summary_instruction,
@@ -176,6 +177,9 @@ class ResultContext:
     dictionary: Optional[DictionaryResult]
     primary_text: Optional[str]
     original_length: Optional[int]
+    direction: str
+    summarized: bool
+    document: Optional[ResultDocument] = None
 
 
 @dataclass(frozen=True)
@@ -674,6 +678,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             pass
 
     def _run_startup_tasks(self):
+        if _cc_update.ISOLATED_PREVIEW:
+            return
         try:
             launcher = ensure_branded_launcher()
             shortcuts_ok = ensure_startmenu_shortcut()
@@ -692,9 +698,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                 if initialized:
                     self.cfg[CFG.AUTOSTART_INITIALIZED] = True
                     save_config(self.cfg)
-            # Versioned launcher names let an update prepare the next host while
-            # the current one is still running. Repair every enabled shortcut
-            # before removing old hosts so logon can never target a deleted exe.
+            # Repair enabled shortcuts before retiring legacy versioned hosts.
             if is_autostart_enabled():
                 shortcuts_ok = set_autostart(True) and shortcuts_ok
             if shortcuts_ok:
@@ -762,6 +766,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         selection = selection or self._provider_selection()
         if selection.provider_id == CLAUDE_PROVIDER:
             if snapshot is not None:
+                if snapshot.action == "context_lookup" and cancel_event is not None:
+                    return self._call_claude(
+                        text, system_prompt, request=snapshot.request, cancel_event=cancel_event)
                 return self._call_claude(
                     text, system_prompt, request=snapshot.request)
             return self._call_claude(
@@ -891,30 +898,23 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             style.theme_use("clam")
         except Exception:
             pass
-        # Remove the up/down arrow buttons — keep only the trough and thumb.
-        style.layout("CC.Vertical.TScrollbar", [
-            ("Vertical.Scrollbar.trough", {
-                "sticky": "ns",
-                "children": [
-                    ("Vertical.Scrollbar.thumb",
-                     {"expand": "1", "sticky": "nswe"}),
-                ],
-            }),
-        ])
-        style.configure(
-            "CC.Vertical.TScrollbar",
-            gripcount=0,
-            background=self.theme["scroll_thumb"],
-            troughcolor=self.theme["trough"],
-            bordercolor=self.theme["trough"],
-            relief="flat", borderwidth=0,
-            width=8,
-        )
-        style.map(
-            "CC.Vertical.TScrollbar",
-            background=[("active", self.theme["scroll_thumb_active"]),
-                       ("pressed", self.theme["scroll_thumb_active"])],
-        )
+        for axis, sticky in (("Vertical", "ns"), ("Horizontal", "ew")):
+            name = f"CC.{axis}.TScrollbar"
+            style.layout(name, [
+                (f"{axis}.Scrollbar.trough", {
+                    "sticky": sticky,
+                    "children": [
+                        (f"{axis}.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
+                    ],
+                }),
+            ])
+            style.configure(
+                name, gripcount=0, background=self.theme["scroll_thumb"],
+                troughcolor=self.theme["trough"], bordercolor=self.theme["trough"],
+                relief="flat", borderwidth=0, width=8)
+            style.map(name, background=[
+                ("active", self.theme["scroll_thumb_active"]),
+                ("pressed", self.theme["scroll_thumb_active"])])
 
     # ---------- Hotkey detection ----------
     def _on_root_destroy(self, event):
@@ -1332,9 +1332,11 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         self._last_input = text
         self._last_origin = origin
         self._original_length = original_length
+        self._result_direction = self.cfg.get(CFG.DIRECTION, "auto")
         # force_class lets a user override the heuristic — e.g. the code-explain
         # popup's "作为文字翻译" button re-runs a misclassified selection as text.
         self._last_class = force_class or classify_selection(text)
+        self._result_summarized = self._should_summarize(text)
         self._last_dictionary_local = False
         self._last_local_dictionary_result = None
         local_result = None
@@ -1553,6 +1555,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         if self._last_input:
             self._show_loading(self._last_input, origin=self._last_origin,
                                use_cache=False, **self._partial_metadata())
+        elif self._last_origin == "ocr":
+            self._destroy_popup()
+            self._ocr_from_menu()
 
     def _partial_metadata(self):
         total = getattr(self, "_original_length", None)
@@ -1608,9 +1613,16 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         elif self._last_class == "code":
             label = i18n.get("result.title_code")
         elif self._last_input and is_single_word(self._last_input):
-            label = i18n.get("result.title_dict")
+            label = i18n.get("result.local_dict" if getattr(
+                self, "_last_dictionary_local", False) else "result.title_dict")
         else:
-            label = i18n.get("result.title")
+            direction = getattr(self, "_result_direction", "auto")
+            code = direction[3:] if direction.startswith("to_") else ""
+            if code in LANGUAGES:
+                label = i18n.get("result.retranslate_to").format(
+                    language=self._language_display_name(code, *LANGUAGES[code]))
+            else:
+                label = i18n.get("result.auto")
         return i18n.partial_label(label, self._last_input,
                                   getattr(self, "_original_length", None))
 
@@ -1652,13 +1664,17 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             provider_id, model, direction, summary_enabled, language, prompt_revision)
 
     def _remember_result(self, ok, title, text):
+        document = getattr(getattr(self, "popup", None), "_document", None)
         self._last_result_context = ResultContext(
             source=getattr(self, "_last_input", None),
             origin=getattr(self, "_last_origin", "text"),
             content_class=getattr(self, "_last_class", "text"),
             dictionary=getattr(self, "_last_local_dictionary_result", None),
             primary_text=getattr(getattr(self, "popup", None), "_primary_result", None),
-            original_length=getattr(self, "_original_length", None))
+            original_length=getattr(self, "_original_length", None),
+            direction=getattr(self, "_result_direction", "auto"),
+            summarized=getattr(self, "_result_summarized", False),
+            document=document if isinstance(document, ResultDocument) else None)
         self._last_result_ok = bool(ok)
         self._last_result_title = title or ""
         self._last_result_text = (text or "").strip()
@@ -2329,6 +2345,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                 self.popup = self._make_popup(current, anchor=anchor,
                                               title=self._result_title(),
                                               reveal=False)
+                if getattr(self.popup, "_v2", False):
+                    # Account for the real localized controls before first paint.
+                    self._add_result_controls(self.popup, True, pending=True)
                 # First stream frame: lock width and initialize grow-only height.
                 self._set_popup_text(current, stream_grow=True)
                 self._bring_to_front(self.popup)
@@ -2349,6 +2368,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                 if getattr(self.popup._text, "_rich", False):
                     self.popup._text._rich_highlight = True
                 self._add_result_controls(self.popup, True)
+                self._prepare_result_content(self.popup, final)
                 self._set_popup_text(final, stream_grow=True, stream_final=True)
                 self._remember_result(True, self._result_title(True), final)
                 return
@@ -2370,7 +2390,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
 
     def _call_claude(self, text: str, system_prompt: Optional[str] = None,
                      *, model: Optional[str] = None,
-                     request=None) -> Tuple[bool, str]:
+                     request=None, cancel_event=None) -> Tuple[bool, str]:
         if request is not None:
             text, system_prompt, model = (
                 request.user_text, request.system_prompt, request.model)
@@ -2387,24 +2407,31 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             # Pass the text via stdin, NOT as a CLI argument: claude -p treats a
             # newline in an argument as end-of-input and would translate only the
             # first line/paragraph. stdin delivers the whole selection intact.
-            proc = subprocess.run(
-                [CLAUDE_CMD, "-p", "--safe-mode", "--model", model,
-                 "--system-prompt", system_prompt,
-                 "--output-format", "json",
-                 "--tools", "",   # no tools needed → smaller prompt, faster API
-                 "--exclude-dynamic-system-prompt-sections",
-                 "--no-session-persistence"],
-                input=payload,
-                capture_output=True, text=True, encoding="utf-8",
-                timeout=request.timeout_seconds if request is not None else 60,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            command = [
+                CLAUDE_CMD, "-p", "--safe-mode", "--model", model,
+                "--system-prompt", system_prompt, "--output-format", "json",
+                "--tools", "", "--exclude-dynamic-system-prompt-sections",
+                "--no-session-persistence"]
+            timeout = request.timeout_seconds if request is not None else 60
+            if cancel_event is not None:
+                proc = _cc_warm.run_cancellable_claude(command, payload, timeout, cancel_event)
+                if proc is None or cancel_event.is_set():
+                    return False, i18n.get("error.cancelled")
+                if proc.returncode:
+                    return False, self._humanize_error(proc.stderr or "")
+            else:
+                proc = subprocess.run(
+                    command, input=payload, capture_output=True, text=True, encoding="utf-8",
+                    timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
             if proc.stdout:
                 out = proc.stdout.strip()
                 # Prefer the JSON envelope's "result"; if the CLI returned plain
                 # text instead (happens for some prompts), use it directly.
                 try:
-                    result = json.loads(out).get("result", "").strip()
+                    envelope = json.loads(out)
+                    if cancel_event is not None and envelope.get("is_error"):
+                        return False, self._humanize_error(envelope.get("result", ""))
+                    result = envelope.get("result", "").strip()
                     if result:
                         log_perf("oneshot_cli_done", {
                             "chars": len(text),
@@ -2466,9 +2493,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         title = self._result_title(ok)
         anchor = self._cycle_popup_anchor()
         self._destroy_popup()
-        self._remember_result(ok, title, result)
         self.popup = self._make_popup(result, anchor=anchor, is_error=not ok,
                                       title=title, highlight=ok, result_actions=True)
+        self._remember_result(ok, title, result)
         if record and ok and history_meta is not None:
             self._record_history(
                 job_id, history_meta, result,
@@ -2516,8 +2543,12 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._last_local_dictionary_result = context.dictionary
             self._last_dictionary_local = context.dictionary is not None
             self._original_length = context.original_length
+            self._result_direction = context.direction
+            self._result_summarized = context.summarized
         ok = self._last_result_ok
-        self.popup = self._make_popup(self._last_result_text, anchor=anchor,
+        document = context.document if context is not None else None
+        self.popup = self._make_popup(document.raw if document else self._last_result_text,
+                                      document=document, anchor=anchor,
                                       is_error=not ok,
                                       title=self._last_result_title,
                                       highlight=ok, result_actions=True)

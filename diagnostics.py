@@ -99,6 +99,19 @@ def describe_model_routing(app_model, backend_mode, backend_model):
     return i18n.get("diagnostics.routing.no_proxy")
 
 
+def translation_failure_action(detail, *, codex=False):
+    detail = (detail or "").casefold()
+    if any(k in detail for k in ("timeout", "超时")):
+        return i18n.get("diagnostics.action.retry_after_timeout")
+    if any(k in detail for k in ("rate limit", "429", "限流", "频率")):
+        return i18n.get("diagnostics.action.retry_after_rate_limit")
+    if any(k in detail for k in ("not logged in", "authentication", "unauthorized",
+                                 "login", "未登录", "登录")):
+        return i18n.get("diagnostics.action.check_codex_backend" if codex
+                        else "diagnostics.action.retry_after_login")
+    return i18n.get("diagnostics.action.retry_generic")
+
+
 def build_diagnostics_actions(snapshot):
     snapshot = dict(snapshot or {})
     backend = dict(snapshot.get("backend") or {})
@@ -107,8 +120,6 @@ def build_diagnostics_actions(snapshot):
     endpoint_probe = snapshot.get("endpoint_probe")
     ps_policy = dict(snapshot.get("powershell_policy") or {})
     last_result = dict(snapshot.get("last_result") or {})
-    detail = ((last_result.get("detail") or "") + "\n" +
-              (last_result.get("preview") or "")).casefold()
 
     actions = []
     if not cli.get("ok"):
@@ -127,15 +138,8 @@ def build_diagnostics_actions(snapshot):
         actions.append(i18n.get("diagnostics.action.use_claude_cmd"))
 
     if last_result.get("ok") is False:
-        if any(k in detail for k in ("timeout", "超时")):
-            actions.append(i18n.get("diagnostics.action.retry_after_timeout"))
-        elif any(k in detail for k in ("rate limit", "429", "限流", "频率")):
-            actions.append(i18n.get("diagnostics.action.retry_after_rate_limit"))
-        elif any(k in detail for k in ("not logged in", "authentication",
-                                       "unauthorized", "login", "未登录", "登录")):
-            actions.append(i18n.get("diagnostics.action.retry_after_login"))
-        else:
-            actions.append(i18n.get("diagnostics.action.retry_generic"))
+        detail = (last_result.get("detail") or "") + "\n" + (last_result.get("preview") or "")
+        actions.append(translation_failure_action(detail))
 
     if not actions:
         actions.append(i18n.get("diagnostics.action.no_action_needed"))

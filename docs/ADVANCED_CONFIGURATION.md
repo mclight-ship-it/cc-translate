@@ -46,6 +46,20 @@ The first launch creates a small branded launcher and a Start menu shortcut.
 The application still runs from the Git checkout, which also enables safe
 self-update.
 
+### Keep the Windows notification icon in place
+
+Start CC Translate from the Start menu. That shortcut, startup at sign-in and
+normal updates reuse `%APPDATA%\CC Translate\CCTranslate.exe`. Windows remembers
+your show/hide choice for that path. Running the script directly with Python or
+moving the executable can create a separate icon entry.
+
+For a local preview, exit the running app and run `python -m tools.preview_windows`
+from the checkout using the same Python environment. Do **not** redirect
+`APPDATA` first. The preview verifies and reuses the installed host without
+rewriting it, skips shortcut maintenance and self-update, and discards its
+separate settings and history on exit. To keep them, pass `--profile-root`
+with an existing, separate directory. This isolates app data, not CLI sign-in.
+
 ## Provider authentication
 
 ### OpenAI GPT through Codex

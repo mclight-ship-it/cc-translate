@@ -47,6 +47,25 @@ class TestInlineSpans(unittest.TestCase):
 
 
 class TestBlocks(unittest.TestCase):
+    def test_numbered_items_keep_indentation_punctuation_and_jumps(self):
+        for source in ("1. one\n  3. three\n7. seven", "02) second\n05) fifth",
+                       "3.\nNext line\n4. Last", "1. a\n\n2. b"):
+            self.assertEqual(reconstruct(tr.iter_rich_segments(source)), source)
+
+    def test_dictionary_history_is_readable_and_expands_hidden_senses(self):
+        from cc_rich import readable_segments
+        sources = encode_source_details([{
+            "id": "example", "label": "Fixture", "version": "2", "license": "Test license",
+        }])
+        full = "## spring [[cc-instant]]\n- season\n- water\n" + sources
+        collapsed = "## spring [[cc-instant]]\n- season\n" + encode_more_senses(1, full) + "\n" + sources
+        text = reconstruct(readable_segments(collapsed + "\n\n### AI\nMore context"))
+        self.assertNotIn("[[cc-", text)
+        self.assertEqual(text.count("season"), 1)
+        self.assertIn("water", text)
+        self.assertEqual(text.count("Fixture 2 (Test license)"), 1)
+        self.assertTrue(text.endswith("AI\nMore context"))
+
     def test_heading(self):
         segs = tr.iter_rich_segments("# 标题行")
         self.assertEqual(segs[0], ("标题行", "rich_h1"))

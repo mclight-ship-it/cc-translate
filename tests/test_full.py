@@ -674,6 +674,46 @@ class TestThemeResolution(unittest.TestCase):
 class TestAdaptiveTrayIcon(unittest.TestCase):
     """The tray icon adapts to the taskbar (light/dark) theme."""
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows notification area only")
+    def test_windows_tray_preserves_existing_shell_id_across_rebuilds(self):
+        import cc_app_tray
+        import pystray
+        from pystray._util import win32
+
+        # Inspect the real backend's NOTIFYICONDATA without registering any
+        # icons or windows in the user's notification area.
+        with unittest.mock.patch.object(win32, "Shell_NotifyIcon") as notify, \
+                unittest.mock.patch.object(pystray.Icon, "_register_class"), \
+                unittest.mock.patch.object(pystray.Icon, "_assert_icon_handle"), \
+                unittest.mock.patch.object(cc_app_tray.threading, "Thread"), \
+                unittest.mock.patch.object(cc_app_tray, "detect_taskbar_theme",
+                                           side_effect=["dark", "light"] * 2):
+            for hwnd in (101, 202):
+                notify.reset_mock()
+                app = object.__new__(tr.TranslatorApp)
+                app.root = unittest.mock.Mock()
+                app._load_tray_image = unittest.mock.Mock(return_value=object())
+                app._start_tray()
+                icon = app.tray
+                icon._hwnd = hwnd
+                icon.visible = True
+                icon.title = "CC Translate preview"
+                icon.notify("Updated")
+                icon.remove_notification()
+                app._watch_taskbar_theme()
+                icon._on_display_change(0, 0)
+                icon._on_taskbarcreated(0, 0)
+                icon.visible = False
+                self.assertEqual(app._tray_theme, "light")
+                codes = [call.args[0] for call in notify.call_args_list]
+                self.assertGreaterEqual(codes.count(win32.NIM_ADD), 3)
+                self.assertIn(win32.NIM_MODIFY, codes)
+                self.assertEqual(codes[-1], win32.NIM_DELETE)
+                for call in notify.call_args_list:
+                    data = call.args[1]
+                    self.assertEqual((data.hWnd, data.uID), (hwnd, 0))
+                    self.assertFalse(data.uFlags & win32.NIF_GUID)
+
     def test_detect_taskbar_theme_returns_valid(self):
         self.assertIn(tr.detect_taskbar_theme(), ("light", "dark"))
 

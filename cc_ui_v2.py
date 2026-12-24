@@ -67,9 +67,10 @@ _PALETTES = {
         glass_border=(255, 255, 255, 40),
         border=(255, 255, 255, 36),
         fg=(238, 241, 255), sub=(170, 178, 213), hint=(127, 136, 173),
+        accent=(161, 121, 255), rule=(44, 48, 92), menu_hover=(46, 51, 96),
         btn=(255, 255, 255, 18), btn_brd=(255, 255, 255, 30),
         field=(16, 17, 28, 255), field_brd=(150, 130, 255),
-        panel=(22, 23, 31),                 # solid inner panel for body text / ttk
+        panel=(22, 23, 31),
         ok=(110, 231, 168), err=(240, 113, 120),
     ),
     "light": dict(
@@ -82,6 +83,7 @@ _PALETTES = {
         glass_border=(255, 255, 255, 200),
         border=(20, 30, 70, 28),
         fg=(28, 35, 64), sub=(83, 96, 138), hint=(128, 137, 168),
+        accent=(124, 92, 246), rule=(214, 220, 240), menu_hover=(228, 232, 246),
         btn=(255, 255, 255, 180), btn_brd=(20, 30, 70, 26),
         field=(255, 255, 255, 255), field_brd=(150, 130, 255),
         panel=(248, 250, 253),
@@ -159,7 +161,7 @@ def load_font(kind, size_pt, scale):
 
 # Segoe MDL2 Assets glyphs (the same icon font the app's tk buttons use) drawn
 # via PIL so the v2 chip buttons carry crisp modern icons, not tofu boxes.
-_MDL2_GLYPHS = {"copy": "\uE8C8", "pin": "\uE718", "close": "\uE711",
+_MDL2_GLYPHS = {"copy": "\uE8C8", "pin": "\uE718", "close": "\uE711", "more": "\uE712",
                 "retry": "\uE72C", "mail": "\uE715", "code": "\uE943",
                 "coffee": "\uEC32", "info": "\uE946"}
 
@@ -668,7 +670,7 @@ def status_dot(color, size=8, scale=1.0):
 # Every top-right control (soft pill + ghost icon) bakes to this device height
 # so Copy / pin / close line up perfectly (same centre, same top) — no more one
 # button sitting taller or a pushpin floating high.
-SOFT_BTN_H_PTS = 30
+SOFT_BTN_H_PTS = 32
 
 
 def brand_badge(size_pt, palette, scale=1.0):
@@ -746,18 +748,8 @@ def instant_badge(palette, scale=1.0, size_pt=18):
 
 def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
               hover=False, caret=False, min_w=0, grad=False, danger=False,
-              ghost=False):
-    """A soft translucent rounded pill button (RGBA) — the concept's primary
-    top-right action style (e.g. 复制 / 操作). Optional MDL2 ``icon`` and a
-    ``caret`` down-triangle (drawn, never a tofu box). No hard border; a full
-    pill radius and a gentle white fill that brightens on ``hover``. ``danger``
-    uses the palette's error colour for a destructive primary action. Every pill
-    bakes to the SAME height (``SOFT_BTN_H_PTS``) regardless of whether it has an
-    icon, so 复制 and 操作 are the same size and sit on the same line. ``min_w``
-    (device px) floors the width so sibling pills match; the content is centred
-    in the extra room. ``grad`` swaps the soft wash for a filled brand-gradient
-    surface with white ink (the accented "primary" pill, e.g. 请喝咖啡).
-    ``ghost`` keeps only the text visible until hover reveals a tinted pill."""
+              ghost=False, primary=False):
+    """Use the brand gradient for primary actions and a soft wash for secondary ones."""
     if not PIL_OK:
         return None
     pw = scaled(12, scale)
@@ -771,23 +763,22 @@ def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
         b = probe.textbbox((0, 0), text, font=font)
         tw, th = b[2] - b[0], b[3] - b[1]
     if glyph and ifont:
-        b = probe.textbbox((0, 0), glyph, font=ifont)
-        iw, ih = b[2] - b[0], b[3] - b[1]
+        glyph_box = probe.textbbox((0, 0), glyph, font=ifont)
+        iw, ih = glyph_box[2] - glyph_box[0], glyph_box[3] - glyph_box[1]
     cgap = gap if (iw and tw) else 0
     cw = scaled(8, scale) if caret else 0
     ccgap = scaled(5, scale) if caret else 0
     content_w = iw + cgap + tw + ccgap + cw
     W = max(1, content_w + pw * 2, int(min_w))
     H = scaled(SOFT_BTN_H_PTS, scale)
+    radius = H // 2 if grad else scaled(7, scale)
     is_dark = palette["is_dark"]
-    if grad:
-        # A filled brand-gradient pill (violet -> pink), white ink; hover lifts
-        # the whole surface with a faint white sheen.
-        img = gradient_round(W, H, H // 2, stops=BRAND, angle=120)
+    if primary or grad:
+        img = gradient_round(W, H, radius, stops=BRAND, angle=120)
         if hover:
             sheen = Image.new("RGBA", (W, H), (255, 255, 255, 0))
             sheen.putalpha(
-                rounded_mask(W, H, H // 2).point(
+                rounded_mask(W, H, radius).point(
                     lambda alpha: alpha * 30 // 255))
             img.alpha_composite(sheen)
         ink = (255, 255, 255, 255)
@@ -799,7 +790,7 @@ def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
             ink_rgb = tuple(palette["err"])
             if hover:
                 d.rounded_rectangle(
-                    (0, 0, W - 1, H - 1), radius=H // 2,
+                    (0, 0, W - 1, H - 1), radius=radius,
                     fill=ink_rgb + (38 if is_dark else 26,))
         else:
             ink_rgb = tuple(palette["sub"])
@@ -807,7 +798,7 @@ def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
                 fill = ((255, 255, 255, 30) if is_dark
                         else (36, 48, 92, 28))
                 d.rounded_rectangle(
-                    (0, 0, W - 1, H - 1), radius=H // 2, fill=fill)
+                    (0, 0, W - 1, H - 1), radius=radius, fill=fill)
         ink = ink_rgb + (255,)
     elif danger:
         err = tuple(palette["err"])
@@ -818,7 +809,7 @@ def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         d.rounded_rectangle(
-            (0, 0, W - 1, H - 1), radius=H // 2, fill=err + (255,))
+            (0, 0, W - 1, H - 1), radius=radius, fill=err + (255,))
         ink = (255, 255, 255, 255)
     else:
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -827,19 +818,17 @@ def soft_pill(text=None, icon=None, font=None, palette=None, scale=1.0,
             fill = (255, 255, 255, 30 if hover else 16)
             ink = (238, 241, 255, 255) if hover else (206, 212, 235, 255)
         else:
-            # Light mode needs a clearly visible surface: a ~5% navy wash read as
-            # "disabled". Give the pill a soft, visible lavender-grey fill and
-            # darker ink so it looks like a real button on white.
             fill = (36, 48, 92, 46 if hover else 28)
             ink = (28, 35, 64, 255) if hover else (66, 76, 112, 255)
-        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2, fill=fill)
+        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=radius, fill=fill)
     # Centre the icon+text+caret block horizontally (so a min_w-floored pill
     # keeps its content centred, not left-hugging).
     ox = max(pw, (W - content_w) // 2)
     if glyph and ifont:
-        b = probe.textbbox((0, 0), glyph, font=ifont)
+        if not text and not caret:
+            return _center_glyph(img, glyph, ifont, glyph_box, ink)
         idy = scaled(_ICON_DY.get(icon, 0), scale)
-        d.text((ox - b[0], (H - ih) / 2 - b[1] + idy), glyph, font=ifont,
+        d.text((ox - glyph_box[0], (H - ih) / 2 - glyph_box[1] + idy), glyph, font=ifont,
                fill=ink)
         ox += iw + cgap
     if text and font:
@@ -877,32 +866,28 @@ def ghost_icon(icon, palette, scale=1.0, hover=False, danger=False,
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     ink = (206, 212, 235, 255) if palette["is_dark"] else (74, 84, 120, 255)
-    if active:
-        # Toggled-on (pinned): the glyph turns red and rotates 45° CCW — a clear,
-        # lively state change (a "stuck-in" pushpin) rather than an extra chip.
+    if active or (danger and hover):
         ink = tuple(palette["err"]) + (255,)
         if hover:
-            d.rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2,
+            d.rounded_rectangle((0, 0, W - 1, H - 1), radius=scaled(7, scale),
                                 fill=tuple(palette["err"]) + (40,))
-    elif danger and hover:
-        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2,
-                            fill=tuple(palette["err"]) + (40,))
-        ink = tuple(palette["err"]) + (255,)
     elif hover:
-        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=H // 2,
+        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=scaled(7, scale),
                             fill=(255, 255, 255, 30) if palette["is_dark"]
                             else (36, 48, 92, 34))
         ink = (238, 241, 255, 255) if palette["is_dark"] else (28, 35, 64, 255)
-    # Centre by the glyph's TIGHT ink bounding box, not textbbox: MDL2 glyphs
-    # carry asymmetric side-bearings (the pushpin ink leans up-and-right), so
-    # bbox-centring left the icon visibly high/off inside the disc. Render the
-    # glyph on its own layer, crop to real ink, then composite dead-centre.
+    return _center_glyph(img, glyph, ifont, b, ink, rotate=active)
+
+
+def _center_glyph(img, glyph, font, box, ink, *, rotate=False):
+    """Centre visible ink, excluding MDL2 padding below the dots and beside the pin."""
+    W, H = img.size
     gly = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(gly).text((-b[0], -b[1]), glyph, font=ifont, fill=ink)
+    ImageDraw.Draw(gly).text((-box[0], -box[1]), glyph, font=font, fill=ink)
     ink_bbox = gly.getbbox()
     if ink_bbox:
         cropped = gly.crop(ink_bbox)
-        if active:
+        if rotate:
             # Supersample around the rotation so the 45° edges stay smooth.
             ss = 4
             big = cropped.resize((cropped.width * ss, cropped.height * ss),
@@ -917,101 +902,21 @@ def ghost_icon(icon, palette, scale=1.0, hover=False, danger=False,
 
 def bake_input_field(w, h, radius, palette, scale=1.0, focused=False,
                      inset=None):
-    """Bake a rounded input field (RGBA, transparent outside the field).
-
-    Dark mode: a soft violet bloom bleeds from the field edge (reads as emitted
-    light against the deep-navy card), a dark rounded fill on top, and a subtle
-    violet hairline — brighter when ``focused``.
-
-    Light mode: a wide coloured bloom over WHITE only reads as a dirty grey
-    smudge (you can't emit light brighter than white), so instead the field gets
-    a clean, tight neutral drop-shadow to lift it off the surface plus a crisp
-    violet ring that strengthens on focus — a modern Fluent-style input.
-
-    Returns ``(image, inset)`` where ``inset`` is the transparent margin (device
-    px) reserved around the field for the halo/shadow; place the text widget at
-    that offset. ``inset`` may be passed by the caller (generous so the blur
-    fades fully inside the image — otherwise it clips to a hard line); defaults
-    to a compact 11px."""
+    """A violet inset focus ring without an outside blur."""
     if not PIL_OK:
         return None, 0
     w = max(1, int(w))
     h = max(1, int(h))
-    inset = scaled(11, scale) if inset is None else int(inset)
+    inset = scaled(2, scale) if inset is None else int(inset)
     x0, y0, x1, y1 = inset, inset, w - 1 - inset, h - 1 - inset
     if x1 <= x0 or y1 <= y0:
         return Image.new("RGBA", (w, h), (0, 0, 0, 0)), inset
-    gcol = tuple((palette.get("field_brd") or (150, 130, 255)))[:3]
-    is_dark = palette["is_dark"]
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-
-    def _safe_sigma(desired_logical, grow_dev):
-        # Clamp a layer's blur radius so its tail (~3*sigma beyond ``grow``) still
-        # fades to ~0 *inside* the transparent ``inset`` margin. Otherwise the
-        # Gaussian gets clipped flat at the image edge and shows a hard
-        # horizontal line (the seam the field used to have above/below it).
-        sig = scaled(desired_logical, scale)
-        return min(float(sig), max(1.0, (inset - grow_dev - 1) / 3.0))
-
-    if is_dark:
-        # Three blurred violet layers (wide+faint under mid under tight+strong)
-        # = a smooth, clearly-visible bloom that falls off gently. Alphas are
-        # (unfocused, focused). Kept small enough that, with the caller's
-        # generous inset, the bloom fades to ~0 before the image edge (no clip).
-        for grow, alpha_f, blur in (
-                (scaled(3, scale), (0.26, 0.40), 6),
-                (scaled(1, scale), (0.42, 0.62), 4),
-                (0, (0.62, 0.90), 2)):
-            glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            a = int(255 * (alpha_f[1] if focused else alpha_f[0]))
-            ImageDraw.Draw(glow).rounded_rectangle(
-                (x0 - grow, y0 - grow, x1 + grow, y1 + grow),
-                radius=int(radius) + grow, fill=gcol + (a,))
-            canvas.alpha_composite(glow.filter(ImageFilter.GaussianBlur(
-                _safe_sigma(blur, grow))))
-    else:
-        # Light mode: a soft, airy lavender haze that hugs the field and fades
-        # gently outward. The colour is a VERY high-luminance periwinkle (almost
-        # white) and the alphas are low, so any partial coverage over white stays
-        # clean and airy — a faint bloom of light rather than the earlier
-        # grey-purple smudge that read "dirty". Layers spread wide for a
-        # comfortable transition with no tight dark band at the edge.
-        halo = (233, 226, 250)          # near-white periwinkle, very high luma
-        base = 1.3 if focused else 1.0
-        for grow, alpha, blur in (
-                (scaled(6, scale), 0.055 * base, 12),
-                (scaled(3, scale), 0.07 * base, 8),
-                (0, 0.08 * base, 5)):
-            gl = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            ImageDraw.Draw(gl).rounded_rectangle(
-                (x0 - grow, y0 - grow, x1 + grow, y1 + grow),
-                radius=int(radius) + grow,
-                fill=halo + (int(255 * min(alpha, 1.0)),))
-            canvas.alpha_composite(gl.filter(ImageFilter.GaussianBlur(
-                _safe_sigma(blur, grow))))
-        # On focus we DON'T add a blurred ring (blurring a thin violet stroke
-        # smears into a grey mush that hugs the border and reads "dirty"). The
-        # crisp violet border below already brightens on focus; the halo above
-        # is a touch stronger. That keeps the focus state clean.
-    # Draw the crisp field fill + hairline outline on a supersampled layer, then
-    # downscale (LANCZOS) so the rounded corners are anti-aliased (the non-AA
-    # rounded_rectangle showed corner stair-stepping, worst on white).
-    if is_dark:
-        brd_a = 190 if focused else 110
-    else:
-        # A calm violet ring at rest, clearly stronger on focus.
-        brd_a = 220 if focused else 120
-    ss = 4
-    top = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
-    td = ImageDraw.Draw(top)
-    sx0, sy0, sx1, sy1 = x0 * ss, y0 * ss, (x1 + 1) * ss - 1, (y1 + 1) * ss - 1
-    td.rounded_rectangle((sx0, sy0, sx1, sy1), radius=int(radius) * ss,
-                         fill=tuple(palette["field"]))
-    td.rounded_rectangle((sx0, sy0, sx1, sy1), radius=int(radius) * ss,
-                         outline=gcol + (brd_a,),
-                         width=max(1, scaled(1, scale)) * ss)
-    canvas.alpha_composite(
-        top.resize((w, h), Image.LANCZOS))
+    stroke = max(1, scaled(2 if focused else 1, scale))
+    frame = palette["field_brd" if focused else "rule"]
+    ImageDraw.Draw(canvas).rounded_rectangle(
+        (x0, y0, x1, y1), radius=int(radius), fill=palette["field"],
+        outline=frame + (255,), width=stroke)
     return canvas, inset
 
 

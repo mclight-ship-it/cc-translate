@@ -73,6 +73,42 @@ def find_claude_cmd():
 
 CLAUDE_CMD = find_claude_cmd()
 
+
+def run_cancellable_claude(command, payload, timeout, cancel_event):
+    """One-shot print request owned by a transient reader, not the warm pool."""
+    if cancel_event.is_set():
+        return None
+    argv = list(command)
+    # Killing the npm .cmd wrapper can leave Claude holding the output pipes.
+    # Use the same executable only when the installed shim actually points to it.
+    if os.path.basename(argv[0]).lower() == "claude.cmd":
+        entry = os.path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+        native = os.path.join(os.path.dirname(argv[0]), entry)
+        if os.path.isfile(native):
+            with open(argv[0], "rb") as shim:
+                if entry.encode("ascii") in shim.read(8192).replace(b"/", os.sep.encode()):
+                    argv[0] = native
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        while not cancel_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                out, err = proc.communicate(payload, timeout=min(0.2, remaining))
+                return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                payload = None  # Resume the same read, never submit the input twice.
+        return None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 # ---------------------------------------------------------------------------
 # Pool configuration constants
 # ---------------------------------------------------------------------------

@@ -297,10 +297,24 @@ def _default_icon_path():
 
 
 def launcher_filename():
-    # Windows remembers tray-icon visibility against the executable path.
-    # Keep this name stable across app releases so an upgrade does not appear
-    # to be a brand-new tray app and return the icon to the overflow area.
+    # Explorer remembers the full executable path, not just the display name.
     return ORIGINAL_FILENAME
+
+
+def running_launcher():
+    """The actual CC Translate host seen by Explorer, not CPython's sys.executable."""
+    if sys.platform != "win32":
+        return None
+    get_path = ctypes.WinDLL("kernel32", use_last_error=True).GetModuleFileNameW
+    get_path.argtypes = (wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD)
+    get_path.restype = wintypes.DWORD
+    path = ctypes.create_unicode_buffer(32768)
+    length = get_path(None, path, len(path))
+    if not length or length >= len(path):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if os.path.basename(path.value).casefold() == ORIGINAL_FILENAME.casefold():
+        return path.value
+    return None
 
 
 def cleanup_old_launchers(launcher_dir, current):
@@ -463,19 +477,8 @@ def _retire_legacy_binding(launcher_dir, library):
         os.replace(path, os.path.join(retired, "pyvenv.cfg"))
 
 
-def ensure_branded_launcher(pythonw, launcher_dir, version, icon_path=None):
-    """Create the stable-path branded host and return its path.
-
-    The launcher is an identity shim rather than the source app itself, so an
-    already valid launcher is intentionally kept across app versions. Its
-    VERSIONINFO reflects the release that first created it; the live app version
-    remains available inside CC Translate.
-    """
-    if icon_path is None:
-        icon_path = _default_icon_path()
+def _host_spec(pythonw):
     pythonw = os.path.abspath(pythonw)
-    launcher_dir = os.path.abspath(launcher_dir)
-    launcher = os.path.join(launcher_dir, launcher_filename())
     machine, library, base_pythonw = _python_runtime(pythonw)
     architecture = {0x14C: "x86", 0x8664: "x64"}.get(machine)
     if architecture is None:
@@ -489,17 +492,46 @@ def ensure_branded_launcher(pythonw, launcher_dir, version, icon_path=None):
     if any(character in path for path in (pythonw, library, base_pythonw)
            for character in "\r\n"):
         raise ValueError("Python runtime paths cannot contain newlines")
-    os.makedirs(launcher_dir, exist_ok=True)
     configuration = f"CC Translate Python host 1\n{pythonw}\n{library}\n{base_pythonw}\n"
-    _write_if_changed(launcher + ".runtime", configuration.encode("utf-8"))
-    if (os.path.isfile(launcher)
+    return template, identity, library, configuration.encode("utf-8")
+
+
+def _matches_host(launcher, identity):
+    return (os.path.isfile(launcher)
             and read_file_description(launcher) == FILE_DESCRIPTION
-            and _pe_identity(launcher) == identity
+            and _pe_identity(launcher) == identity)
+
+
+def existing_branded_launcher(pythonw, launcher_dir):
+    """Borrow the installed host without changing its binary, binding or resources."""
+    launcher = os.path.join(os.path.abspath(launcher_dir), launcher_filename())
+    _, identity, _, configuration = _host_spec(pythonw)
+    if not _matches_host(launcher, identity):
+        raise OSError("A compatible installed CC Translate launcher is required")
+    with open(launcher + ".runtime", "rb") as binding:
+        if binding.read(len(configuration) + 1) != configuration:
+            raise OSError("Use the Python environment bound to the installed CC Translate launcher")
+    return launcher
+
+
+def ensure_branded_launcher(pythonw, launcher_dir, version, icon_path=None):
+    """Keep a valid launcher at the same path across version changes.
+
+    VERSIONINFO reflects the release that first created the launcher, not
+    the live app version shown in CC Translate.
+    """
+    if icon_path is None:
+        icon_path = _default_icon_path()
+    launcher_dir = os.path.abspath(launcher_dir)
+    launcher = os.path.join(launcher_dir, launcher_filename())
+    template, identity, library, configuration = _host_spec(pythonw)
+    os.makedirs(launcher_dir, exist_ok=True)
+    _write_if_changed(launcher + ".runtime", configuration)
+    if (_matches_host(launcher, identity)
             and (not icon_path or launcher_has_icon(launcher, icon_path))):
         _retire_legacy_binding(launcher_dir, library)
         return launcher
 
-    os.makedirs(launcher_dir, exist_ok=True)
     temp_path = f"{launcher}.{os.getpid()}.tmp"
     try:
         shutil.copy2(template, temp_path)

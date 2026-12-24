@@ -43,6 +43,8 @@ from cc_prompts import (
 # ---------------------------------------------------------------------------
 APP_NAME = "CC Translate"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PREVIEW_ENV = "CC_TRANSLATE_ISOLATED_PREVIEW"
+ISOLATED_PREVIEW = os.environ.get(PREVIEW_ENV) == "1"
 # Keep Codex routing independent from Claude/summary behavior. A real route A/B
 # on 0.146.0 showed stable exec winning near 200 chars and app-server revealing
 # first text materially earlier from roughly 400 chars onward.
@@ -53,13 +55,18 @@ def _resolve_data_dir():
     """User data lives in %APPDATA%\\CC Translate so config/history survive
     reinstalls and moving the program folder. Falls back to APP_DIR if the
     per-user location can't be created (e.g. APPDATA unset)."""
-    base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+    base = os.environ.get("APPDATA")
+    if ISOLATED_PREVIEW and not (base and os.path.isabs(base)):
+        raise ValueError("An isolated preview requires its own APPDATA directory")
+    base = base or os.environ.get("LOCALAPPDATA")
     if not base:
         return APP_DIR
     d = os.path.join(base, APP_NAME)
     try:
         os.makedirs(d, exist_ok=True)
     except Exception:
+        if ISOLATED_PREVIEW:
+            raise
         return APP_DIR
     return d
 
@@ -156,7 +163,7 @@ def _user_data_path(name: str) -> str:
     """Resolve a user data file in DATA_DIR, migrating any legacy copy that
     still sits next to the program (APP_DIR) on first run after the move."""
     new = os.path.join(DATA_DIR, name)
-    if DATA_DIR != APP_DIR and not os.path.exists(new):
+    if not ISOLATED_PREVIEW and DATA_DIR != APP_DIR and not os.path.exists(new):
         old = os.path.join(APP_DIR, name)
         if os.path.exists(old):
             try:

@@ -1,11 +1,5 @@
 """cc_app_history — the translation-history window for CC Translate.
 
-HistoryMixin holds the seven methods behind the tray's "History" entry: the
-window opener (open_history/_open_history) and the builders/wirers it composes
-(_build_history_titlebar, _build_history_views, _populate_history_list,
-_render_history_detail, _wire_history_interactions).
-
-Extracted verbatim from ``TranslatorApp`` in translator.pyw (bodies unchanged).
 Like the other cc_app_* mixins this imports only leaf modules (tkinter, i18n,
 cc_rich) and the shared foundation (cc_core) at import time, so there is no
 import cycle: translator.pyw imports this module, never the other way round at
@@ -24,11 +18,14 @@ depends on it — exactly where it was.
 """
 
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 
 import i18n
 
-from cc_rich import iter_rich_segments
+from cc_rich import INSTANT_RESULT_MARKER, readable_segments
+from cc_app_sections import bind_copy_menu, clear_sections, render_document
+from cc_result_content import ResultDocument
+from cc_summary import SUMMARY_MIN_CHARS, is_summarizable_prose
 from cc_core import CFG, POPUP_CORNER_RADIUS, V2_CORNER_RADIUS
 
 # The v2 skin (cc_ui_v2) is optional (needs Pillow). Import it guarded so a
@@ -41,33 +38,29 @@ except Exception:
     ccv2 = None
 
 
-# Vivid, brand-harmonious accent per history entry kind — the coloured tag chip
-# that anchors each card row in the v2 list (mirrors the POC's 译/词/码/图 chips).
-_TAG_COLORS = {
-    "text": (91, 124, 250),    # translation — blue
-    "dict": (139, 108, 246),   # dictionary  — violet
-    "code": (168, 92, 230),    # code        — purple
-    "ocr": (99, 132, 241),     # screenshot  — indigo-blue
-}
+_HIST_R_CONTROL = 7
+_HIST_PAD = 10
 
-# Shared corner-radius scale for the v2 history window (unscaled px; every use
-# goes through ccv2.scaled). One source of truth so surfaces that stack in the
-# same column round ALIKE instead of drifting to accidental 11-vs-12 mismatches.
-_HIST_R_CONTROL = 12   # search field · filter pill · list cards (the tap targets)
-_HIST_R_PANEL = 14     # the large detail surface (a touch rounder)
-_HIST_R_CHIP = 8       # the small kind badge
 
-# Shared inner padding for the v2 history controls (unscaled px). The card's chip
-# sits this far from its left edge and the row text keeps the same margin on the
-# right, so the search field's text (same inset) lines up with the chips beneath.
-_HIST_PAD = 15
+def _history_rows(entries):
+    """Index the words users can see, not encoded dictionary controls."""
+    import translator as _tr
+    rows = []
+    for entry in entries or ():
+        raw = entry.get("output") or ""
+        kind = _tr.history_entry_kind(entry)
+        if "[[cc-" in raw and (kind == "dict" or (
+                kind == "text" and INSTANT_RESULT_MARKER in raw)):
+            plain = "".join(chunk for chunk, _ in readable_segments(raw))
+            entry = dict(entry, output=plain, _dictionary_markup=raw)
+        rows.append(entry)
+    return rows
 
 
 def _history_relative_time(ts):
     """A friendly relative timestamp ("刚刚" / "3 分钟前" / "2 小时前" / "昨天")
     from the stored ``"%Y-%m-%d %H:%M"`` string, falling back to a compact date
     for anything older than a day, or the raw string if it can't be parsed."""
-    import time as _time
     from datetime import datetime
     if not ts:
         return ""
@@ -144,13 +137,7 @@ class _ListboxHistoryList:
 
 
 class _CardHistoryList:
-    """The v2 history list: a scrollable column of comfortable two-line cards
-    (coloured kind chip + title + relative time), mirroring the roomy POC. Drawn
-    on a single Canvas — cards and chips are cached baked images (they sit on the
-    opaque panel, so their anti-aliased corners blend cleanly, no colour-key
-    grit), while the title/time are live Canvas text (crisp CJK, no per-row
-    baking). Exposes render/select/selected_index/bind_select so the shared
-    wiring treats it exactly like the legacy Listbox."""
+    """Two-line history rows with a single movable selection highlight."""
 
     def __init__(self, app, parent, *, theme, font, scale):
         self.app = app
@@ -160,41 +147,30 @@ class _CardHistoryList:
         self.entries = []
         self.sel = None
         self._cb = None
-        self._rows = []           # per-row canvas item ids
+        self._previews = {}
         self._laid_w = 0
 
-        import tkinter.font as tkfont
         S = lambda v: ccv2.scaled(v, scale)
         self.S = S
-        self.card_h = S(54)
-        self.gap = S(9)
-        # Named row geometry — one source of truth so the chip, the text column
-        # and the right margin stay in agreement (no stray insets). Cards fill the
-        # full column width, so their edges line up exactly with the search field.
-        self.pad_x = S(_HIST_PAD)          # chip left inset == text right margin
-        self.chip_gap = S(12)              # chip -> title/time gap
-        self.card_r = S(_HIST_R_CONTROL)   # card corner radius
-        # NEGATIVE tk font sizes are DEVICE PIXELS, so the title/time render at a
-        # size we control exactly — the old positive point sizes got scaled AGAIN
-        # by the 1.5x display DPI, which is why the title ballooned. Title now
-        # reads a touch larger than the time, both comfortably inside a 54pt card.
-        self._title_font = tkfont.Font(family=font, size=-S(13))
-        self._time_font = tkfont.Font(family=font, size=-S(11))
+        self.card_h = S(55)
+        self.gap = S(3)
+        self.pad_x = S(13)
+        self._title_font = tkfont.Font(family=font, size=-S(14))
+        self._time_font = tkfont.Font(family=font, size=-S(12))
 
         panel = theme["bg"]
         wrap = tk.Frame(parent, bg=panel)
-        # No scrollbar — the list scrolls by wheel only (the ttk bar read as an
-        # ugly seam between the columns). The selected row is always scrolled
-        # into view programmatically.
-        cv = tk.Canvas(wrap, bg=panel, highlightthickness=0, bd=0, takefocus=0)
+        cv = tk.Canvas(wrap, bg=panel, highlightthickness=1, bd=0, takefocus=1,
+                       highlightbackground=panel, highlightcolor=theme["accent"])
         cv.pack(side="left", fill="both", expand=True)
         self.wrap, self.cv = wrap, cv
         cv.bind("<Configure>", self._on_configure)
         cv.bind("<Button-1>", self._on_click)
         cv.bind("<MouseWheel>", self._on_wheel)
-        self._card_normal = None
-        self._card_sel = None
-        self._chips = {}
+        cv.bind("<Up>", lambda _e: self.move(-1))
+        cv.bind("<Down>", lambda _e: self.move(1))
+        cv.bind("<Home>", lambda _e: self.move(-len(self.entries)))
+        cv.bind("<End>", lambda _e: self.move(len(self.entries)))
 
     # -- public adapter interface ------------------------------------------
     def pack(self, **kw):
@@ -202,6 +178,8 @@ class _CardHistoryList:
 
     def render(self, entries):
         self.entries = list(entries)
+        if not self.entries:
+            self._previews.clear()
         if self.sel is not None and self.sel >= len(self.entries):
             self.sel = None
         self._relayout(force=True)
@@ -221,6 +199,12 @@ class _CardHistoryList:
     def bind_select(self, cb):
         self._cb = cb
 
+    def move(self, delta):
+        if self.entries and self._cb:
+            self.select((self.sel or 0) + delta)
+            self._cb()
+        return "break"
+
     # -- internals ---------------------------------------------------------
     def _on_configure(self, _e=None):
         self._relayout()
@@ -235,68 +219,10 @@ class _CardHistoryList:
         # plain floor by the row pitch — no leading-gap offset to subtract.
         idx = int(y // step)
         if 0 <= idx < len(self.entries):
+            self.cv.focus_set()
             self.select(idx)
             if self._cb:
                 self._cb()
-
-    def _card_images(self, w):
-        """(normal, selected) baked rounded-card PhotoImages of width ``w``."""
-        from PIL import Image, ImageDraw
-        S = self.S
-        h = self.card_h
-        r = self.card_r
-
-        def bake(fill_hex, border_hex=None):
-            fill = ccv2.hex_to_rgb(fill_hex)
-            img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            solid = Image.new("RGBA", (w, h), tuple(fill) + (255,))
-            solid.putalpha(ccv2.rounded_mask(w, h, r))
-            img.alpha_composite(solid)
-            if border_hex:
-                ring = Image.new("L", (w, h), 0)
-                ImageDraw.Draw(ring).rounded_rectangle(
-                    (0, 0, w - 1, h - 1), radius=r, outline=255,
-                    width=max(1, S(1.4)))
-                stroke = Image.new("RGBA", (w, h),
-                                   tuple(ccv2.hex_to_rgb(border_hex)) + (255,))
-                stroke.putalpha(ring)
-                img.alpha_composite(stroke)
-            return ccv2.to_photo(img, master=self.app.root)
-
-        normal = bake(self.theme["list_bg"])
-        sel = bake(self.theme["list_sel"], self.theme["accent"])
-        return normal, sel
-
-    def _chip_image(self, kind):
-        if kind in self._chips:
-            return self._chips[kind]
-        import translator as _tr
-        from PIL import Image, ImageDraw
-        S = self.S
-        label = {
-            "text": i18n.get("history.tag.text"),
-            "dict": i18n.get("history.tag.dict"),
-            "code": i18n.get("history.tag.code"),
-            "ocr": i18n.get("history.tag.ocr"),
-        }.get(kind, i18n.get("history.tag.text"))
-        color = _TAG_COLORS.get(kind, ccv2.hex_to_rgb(self.theme["accent"]))
-        f = ccv2.load_font("bold", 11, self.scale)
-        probe = ImageDraw.Draw(Image.new("L", (4, 4)))
-        b = probe.textbbox((0, 0), label, font=f)
-        tw, th = b[2] - b[0], b[3] - b[1]
-        pad_x = S(11)
-        w = tw + pad_x * 2
-        h = S(26)
-        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        solid = Image.new("RGBA", (w, h), tuple(color) + (255,))
-        solid.putalpha(ccv2.rounded_mask(w, h, S(_HIST_R_CHIP)))
-        img.alpha_composite(solid)
-        d = ImageDraw.Draw(img)
-        d.text(((w - tw) / 2 - b[0], (h - th) / 2 - b[1]), label, font=f,
-               fill=(255, 255, 255, 255))
-        photo = ccv2.to_photo(img, master=self.app.root)
-        self._chips[kind] = photo
-        return photo
 
     def _ellipsize(self, text, tkf, max_w):
         text = " ".join((text or "").split())
@@ -320,48 +246,54 @@ class _CardHistoryList:
             return
         if not force and w == self._laid_w:
             return
+        if w != self._laid_w:
+            self._previews.clear()
         self._laid_w = w
         cv.delete("all")
-        self._rows = []
-        card_w = w
-        self._card_normal, self._card_sel = self._card_images(card_w)
         S = self.S
-        text_x = self.pad_x  # chip left inside card
-        # First card hugs y=0 so its top edge lines up with the detail panel's
-        # top edge across the gutter (the cards' inter-row breathing room is the
-        # gap ADDED AFTER each row, not before the first). Starting at self.gap
-        # used to drop the whole list a row lower than the detail card.
+        self._selection = ccv2.to_photo(_bake_round_panel(
+            w, self.card_h, S(_HIST_R_CONTROL), ccv2.hex_to_rgb(self.theme["list_sel"])),
+            master=cv)
+        cv.create_image(0, 0, anchor="nw", image=self._selection, tags="selected")
+        cv.create_rectangle(0, 0, 0, 0, fill=self.theme["accent"], outline="", tags="mark")
+        kinds = _tr.get_history_filter_labels()
         y = 0
-        for idx, e in enumerate(self.entries):
+        for e in self.entries:
             kind = _tr.history_entry_kind(e)
-            chip = self._chip_image(kind)
-            img = self._card_sel if idx == self.sel else self._card_normal
-            bg_id = cv.create_image(0, y, anchor="nw", image=img)
-            chip_w = chip.width()
-            cv.create_image(text_x, y + self.card_h // 2, anchor="w", image=chip)
-            tx = text_x + chip_w + self.chip_gap
-            avail = card_w - tx - self.pad_x
-            title = _tr.history_entry_preview(e, limit=200)
-            title = self._ellipsize(title, self._title_font, avail)
-            when = _history_relative_time(e.get("ts", ""))
-            cv.create_text(tx, y + S(18), anchor="w", text=title,
+            preview = _tr.history_entry_preview(e, limit=200)
+            if preview not in self._previews:
+                self._previews[preview] = self._ellipsize(
+                    preview, self._title_font, w - 2 * self.pad_x)
+            cv.create_text(self.pad_x, y + S(17), anchor="w", text=self._previews[preview],
                            font=self._title_font, fill=self.theme["settings_fg"])
-            cv.create_text(tx, y + S(37), anchor="w", text=when,
+            cv.create_text(self.pad_x, y + S(38), anchor="w",
+                           text=_history_relative_time(e.get("ts", "")),
                            font=self._time_font, fill=self.theme["popup_hint"])
-            self._rows.append({"bg": bg_id, "y": y})
+            cv.create_text(w - self.pad_x, y + S(38), anchor="e", text=kinds[kind],
+                           font=self._time_font, fill=self.theme["popup_hint"])
             y += self.card_h + self.gap
+            cv.create_line(self.pad_x, y - 1, w - self.pad_x, y - 1,
+                           fill=self.theme["popup_border"])
         cv.configure(scrollregion=(0, 0, w, max(y, cv.winfo_height())))
+        self._paint_selection()
+        if self.sel is not None:
+            self._scroll_to(self.sel)
 
     def _paint_selection(self):
-        for idx, row in enumerate(self._rows):
-            img = self._card_sel if idx == self.sel else self._card_normal
-            self.cv.itemconfigure(row["bg"], image=img)
+        if not self._laid_w:
+            return
+        state = "hidden" if self.sel is None else "normal"
+        y = (self.sel or 0) * (self.card_h + self.gap)
+        self.cv.itemconfigure("selected", state=state)
+        self.cv.itemconfigure("mark", state=state)
+        self.cv.coords("selected", 0, y)
+        self.cv.coords("mark", 1, y + self.S(10), self.S(3), y + self.card_h - self.S(10))
 
     def _scroll_to(self, i):
-        if i >= len(self._rows):
+        if not self._laid_w or i >= len(self.entries):
             return
         cv = self.cv
-        top = self._rows[i]["y"]
+        top = i * (self.card_h + self.gap)
         bottom = top + self.card_h
         vh = cv.winfo_height()
         y0 = cv.canvasy(0)
@@ -497,11 +429,7 @@ class HistoryMixin:
 
     def _build_history_views_v2(self, card, *, width, border, theme, font,
                                 scale):
-        """The roomy POC-style history body: a rounded search field over a
-        scrollbar-free card list on the left, an equal-height rounded filter pill
-        over a rounded detail panel on the right, tops aligned across both
-        columns. Returns the same tuple shape as the legacy builder, with a
-        :class:`_CardHistoryList` adapter standing in for the Listbox."""
+        """Keep search and filtering on the list side, leaving the reader clear."""
         import translator as _tr
         S = lambda v: ccv2.scaled(v, scale)
         panel = theme["bg"]
@@ -517,30 +445,27 @@ class HistoryMixin:
         body = tk.Frame(card, bg=panel)
         body.pack(side="top", fill="both", expand=True, padx=S(20), pady=(0, S(4)))
 
-        list_w = max(S(210), int(width * 0.40))
+        list_w = min(max(S(272), int(width * 0.41)), int(width * 0.48))
         left = tk.Frame(body, bg=panel, width=list_w)
         left.pack(side="left", fill="y", expand=False)
         left.pack_propagate(False)
+        tk.Frame(body, bg=border, width=1).pack(side="left", fill="y", padx=S(14))
         right = tk.Frame(body, bg=panel)
-        right.pack(side="left", fill="both", expand=True, padx=(S(16), 0))
+        right.pack(side="left", fill="both", expand=True)
 
-        # One shared row height for the search field and the filter pill, so the
-        # card list (left) and the detail panel (right) start on the SAME line.
-        row_h = S(38)
-        gap_below = S(12)
-
-        # -- left column: rounded search over the scrollbar-free card list --
+        controls = tk.Frame(left, bg=panel)
+        controls.pack(fill="x", pady=(0, S(10)))
+        row_h = S(34)
+        labels = _tr.get_history_filter_labels()
+        filter_var, _filt = self._v2_hist_filter(
+            controls, theme=theme, scale=scale, font=font, height=row_h,
+            labels=labels, pad_below=0)
         search_wrap, search, search_var, search_icon = self._v2_hist_search(
-            left, theme=theme, scale=scale, font=font, height=row_h,
-            pad_below=gap_below)
+            controls, theme=theme, scale=scale, font=font, height=row_h,
+            pad_below=0)
         hlist = _CardHistoryList(self, left, theme=theme, font=font, scale=scale)
         hlist.pack(side="top", fill="both", expand=True)
 
-        # -- right column: rounded filter pill over the rounded detail panel --
-        labels = _tr.get_history_filter_labels()
-        filter_var, _filt = self._v2_hist_filter(
-            right, theme=theme, scale=scale, font=font, height=row_h,
-            labels=labels, pad_below=gap_below)
         detail = self._v2_hist_detail(right, theme=theme, scale=scale, font=font)
         return (bottom, hlist, detail, search_wrap, search, search_icon,
                 search_var, filter_var)
@@ -562,15 +487,22 @@ class HistoryMixin:
         the shared wiring's click-to-focus binding keeps working."""
         S = lambda v: ccv2.scaled(v, scale)
         panel, field, fill, brd = self._v2_hist_surface(theme)
-        cv = tk.Canvas(parent, bg=panel, height=height, highlightthickness=0,
+        cv = tk.Canvas(parent, bg=panel, width=1, height=height, highlightthickness=0,
                        bd=0, takefocus=0)
-        cv.pack(side="top", fill="x", pady=(0, pad_below))
+        cv.pack(side="left", fill="x", expand=True, pady=(0, pad_below))
         var = tk.StringVar()
         entry = tk.Entry(cv, textvariable=var, bg=field, fg=theme["fg"],
                          relief="flat", bd=0, insertbackground=theme["fg"],
                          highlightthickness=0, font=(font, 10))
-        icon = tk.Label(cv, text="⌕", bg=field, fg=theme["popup_hint"],
-                        font=("Segoe UI Symbol", 11))
+        icon = tk.Label(cv, text="\uE721", bg=field, fg=theme["popup_hint"],
+                        font=("Segoe MDL2 Assets", 10), cursor="xterm")
+        prompt = i18n.get("history.search_placeholder")
+        prompt_width = tkfont.Font(root=entry, family=font, size=9).measure(prompt)
+        placeholder = tk.Label(entry, text=prompt,
+                               fg=theme["popup_hint"], bg=field, font=(font, 9),
+                               cursor="xterm", anchor="w", padx=0, bd=0)
+        placeholder.bind("<Button-1>", lambda _e: entry.focus_set())
+        entry._placeholder = placeholder
         state = {"w": 0, "win": None, "iwin": None}
 
         def paint(_e=None):
@@ -578,8 +510,10 @@ class HistoryMixin:
             if w <= 1 or (w == state["w"] and _e is not None):
                 return
             state["w"] = w
-            img = _bake_round_panel(w, height, S(_HIST_R_CONTROL), fill, brd,
-                                    max(1, S(1)))
+            focused = entry.focus_displayof() is entry
+            ring = ccv2.hex_to_rgb(theme["accent"]) if focused else brd
+            img = _bake_round_panel(w, height, S(_HIST_R_CONTROL), fill, ring,
+                                    max(1, S(2 if focused else 1)))
             photo = ccv2.to_photo(img, master=cv)
             cv._bg = photo
             cv.delete("bg")
@@ -592,6 +526,8 @@ class HistoryMixin:
                 cv.coords(state["iwin"], w - S(10), height // 2)
             iw = icon.winfo_reqwidth() + S(10)
             tw = max(1, w - S(_HIST_PAD) - iw)
+            placeholder.configure(text=prompt if tw >= prompt_width else i18n.get(
+                "history.search_short"))
             if state["win"] is None:
                 state["win"] = cv.create_window(
                     S(_HIST_PAD), height // 2, anchor="w", window=entry, width=tw)
@@ -600,6 +536,7 @@ class HistoryMixin:
                 cv.itemconfig(state["win"], width=tw)
 
         cv.bind("<Configure>", paint, add="+")
+        cv._paint_search = paint
         return cv, entry, var, icon
 
     def _v2_hist_filter(self, parent, *, theme, scale, font, height, labels,
@@ -609,11 +546,13 @@ class HistoryMixin:
         Returns ``(var, canvas)``."""
         S = lambda v: ccv2.scaled(v, scale)
         panel, field, fill, brd = self._v2_hist_surface(theme)
-        width = S(116)
+        label_font = tkfont.Font(root=parent, family=font, size=10)
+        width = max(S(76), max(map(label_font.measure, labels.values())) + S(40))
         var = tk.StringVar(value=labels["all"])
         cv = tk.Canvas(parent, bg=panel, height=height, width=width,
-                       highlightthickness=0, bd=0, takefocus=0)
-        cv.pack(side="top", anchor="w", pady=(0, pad_below))
+                       highlightthickness=1, highlightbackground=panel,
+                       highlightcolor=theme["accent"], bd=0, takefocus=1)
+        cv.pack(side="right", padx=(S(7), 0), pady=(0, pad_below))
         img = _bake_round_panel(width, height, S(_HIST_R_CONTROL), fill, brd,
                                 max(1, S(1)))
         photo = ccv2.to_photo(img, master=cv)
@@ -622,10 +561,6 @@ class HistoryMixin:
         lbl = tk.Label(cv, textvariable=var, bg=field, fg=theme["fg"],
                        font=(font, 10))
         cv.create_window(S(_HIST_PAD), height // 2, anchor="w", window=lbl)
-        # Draw the caret as a real filled triangle sized to MATCH the result
-        # window's 操作 ▾ caret (soft_pill: cw=S(8) wide, ch=S(3) half-tall), so
-        # the two dropdown affordances read as one design language — the old
-        # Segoe "▾" glyph was a tiny, mismatched tofu-prone character.
         cw = S(8)
         ch = S(3)
         cx = width - S(13) - cw
@@ -650,53 +585,24 @@ class HistoryMixin:
 
         for wdg in (cv, lbl):
             wdg.bind("<Button-1>", popup)
+        cv.bind("<Return>", popup)
+        cv.bind("<space>", popup)
         return var, cv
 
     def _v2_hist_detail(self, parent, *, theme, scale, font):
-        """The floating rounded detail panel: a baked rounded card on a Canvas
-        with the markdown-lite Text inset. Wheel-scrolls (no scrollbar). Returns
-        the Text widget."""
-        S = lambda v: ccv2.scaled(v, scale)
-        panel, field, fill, brd = self._v2_hist_surface(theme)
-        cv = tk.Canvas(parent, bg=panel, highlightthickness=0, bd=0, takefocus=0)
-        cv.pack(side="top", fill="both", expand=True)
         detail = tk.Text(
-            cv, bg=field, fg=theme["fg"], wrap="word", relief="flat", bd=0,
-            padx=0, pady=0, font=(font, self.cfg[CFG.FONT_SIZE]),
-            selectbackground=theme["sel_bg"], highlightthickness=0,
-            cursor="arrow")
+            parent, bg=theme["bg"], fg=theme["fg"], wrap="word", relief="flat",
+            bd=0, padx=round(5 * scale), pady=0, width=1, height=1,
+            font=(font, self.cfg[CFG.FONT_SIZE]), spacing2=round(3 * scale),
+            selectbackground=theme["sel_bg"], highlightthickness=1,
+            highlightbackground=theme["bg"], highlightcolor=theme["accent"],
+            cursor="xterm", takefocus=1)
+        detail.pack(fill="both", expand=True)
         self._configure_rich_tags(detail)
-        detail.tag_configure(
-            "detail_head",
-            font=("Microsoft YaHei UI", int(self.cfg[CFG.FONT_SIZE]), "bold"),
-            foreground=theme["rich_heading_fg"], spacing1=2, spacing3=6)
-        state = {"w": 0, "h": 0, "win": None}
-
-        def paint(_e=None):
-            w = cv.winfo_width()
-            h = cv.winfo_height()
-            if w <= 1 or h <= 1 or (
-                    w == state["w"] and h == state["h"] and _e is not None):
-                return
-            state["w"], state["h"] = w, h
-            img = _bake_round_panel(w, h, S(_HIST_R_PANEL), fill, brd,
-                                    max(1, S(1)))
-            photo = ccv2.to_photo(img, master=cv)
-            cv._bg = photo
-            cv.delete("bg")
-            cv.create_image(0, 0, anchor="nw", image=photo, tags="bg")
-            cv.tag_lower("bg")
-            pad = S(18)
-            tw = max(1, w - 2 * pad)
-            th = max(1, h - 2 * pad)
-            if state["win"] is None:
-                state["win"] = cv.create_window(
-                    pad, pad, anchor="nw", window=detail, width=tw, height=th)
-            else:
-                cv.coords(state["win"], pad, pad)
-                cv.itemconfig(state["win"], width=tw, height=th)
-
-        cv.bind("<Configure>", paint, add="+")
+        detail.tag_configure("detail_head", font=(font, 9, "bold"),
+                             foreground=theme["accent"], spacing1=4, spacing3=7)
+        detail.tag_configure("source", foreground=theme["popup_hint"])
+        self._auto_text_scrollbar(detail)
         detail.bind(
             "<MouseWheel>",
             lambda e: (detail.yview_scroll(int(-1 * (e.delta / 120)), "units"),
@@ -710,47 +616,56 @@ class HistoryMixin:
                 "end", f"[{_tr.history_entry_tag(e)}] {_tr.history_entry_preview(e)}")
 
     def _render_history_detail(self, detail, entry):
+        import translator as _tr
         detail.config(state="normal")
+        clear_sections(detail)
         detail.delete("1.0", "end")
         # Source stays literal (it may be code the user selected); the result is
         # rendered with the rich markdown-lite tags.
         source_label = i18n.partial_label(
             i18n.get("result.source_label"), entry.get("input"), entry.get("original_length"))
         detail.insert("end", source_label + "\n", "detail_head")
-        detail.insert("end", (entry.get("input", "") or "") + "\n\n")
-        detail.insert("end", f"{i18n.get('result.output_label')}\n", "detail_head")
-        for chunk, tag in iter_rich_segments(entry.get("output", "") or "",
-                                             highlight=True):
-            if tag:
-                detail.insert("end", chunk, tag)
-            else:
-                detail.insert("end", chunk)
+        detail.insert("end", (entry.get("input", "") or "") + "\n\n", "source")
+        result = entry.get("_dictionary_markup") or entry.get("output") or ""
+        document = None
+        kind = _tr.history_entry_kind(entry)
+        if (getattr(detail, "_copy_sections", False) and kind in ("text", "ocr")
+                and "_dictionary_markup" not in entry):
+            # A saved summary setting is not proof that this particular result
+            # was summarized. Require eligible source prose AND both headings.
+            source = entry.get("input") or ""
+            requested = (kind == "text" and "sum1" in (entry.get("sig") or "").split("|")
+                         and len(source) >= SUMMARY_MIN_CHARS and is_summarizable_prose(source))
+            document = ResultDocument.from_response(result, summarized=requested)
+        detail._document = document
+        if not document or not document.multiple:
+            detail.insert("end", f"{i18n.get('result.output_label')}\n", "detail_head")
+        if document:
+            render_document(self, detail, document, self._v2_window_theme())
+        else:
+            for chunk, tag in readable_segments(result, highlight=True):
+                detail.insert("end", chunk, (tag,) if tag else ())
         detail.config(state="disabled")
+        detail.yview_moveto(0)
 
     def _wire_history_interactions(self, win, hlist, detail, entries,
                                    bottom, theme, font, search_wrap, search,
                                    search_icon, search_var, filter_var,
                                    v2=False, scale=1.0):
         import translator as _tr
-        state = {"all": list(entries or ()), "shown": []}
+        state = {"all": _history_rows(entries), "shown": [], "failed": entries is None}
         kind_by_label = {v: k for k, v in _tr.get_history_filter_labels().items()}
         icon_visible = {"on": True}
         default_border = theme["popup_border"]
         status = tk.Label(bottom, text="", bg=theme["settings_bg"],
                           fg=theme["popup_hint"], font=(font, 9))
-        status.pack(side="left", padx=(0, 8), pady=(4, 12))
 
         def set_status(text_, colour=None):
             status.config(text=text_, fg=colour or theme["popup_hint"])
 
         def focus_search(_evt=None):
-            try:
-                search.focus_force()
-            except Exception:
-                try:
-                    search.focus_set()
-                except Exception:
-                    pass
+            search.focus_force()
+            return "break"
 
         def show_search_icon():
             if v2 or icon_visible["on"]:
@@ -772,10 +687,11 @@ class HistoryMixin:
             return False
 
         def sync_search_adornment():
-            # v2's search field is a baked rounded canvas: the glyph is fixed in
-            # place and the focus ring is part of the bake, so there's nothing to
-            # toggle — the legacy pack/highlight dance would only fight the canvas.
             if v2:
+                if search_var.get() or search.focus_displayof() is search:
+                    search._placeholder.place_forget()
+                else:
+                    search._placeholder.place(x=0, y=0, relwidth=1, relheight=1)
                 return
             try:
                 focused = (win.focus_get() == search)
@@ -793,10 +709,14 @@ class HistoryMixin:
             self._apply_ime_composition_font(search, font, 9)
 
         def on_search_focus_in(_evt=None):
+            if v2:
+                search_wrap._paint_search()
             sync_search_adornment()
             win.after_idle(sync_search_ime)
 
         def on_search_focus_out(_evt=None):
+            if v2:
+                search_wrap._paint_search()
             win.after_idle(sync_search_adornment)
 
         def on_window_click(evt=None):
@@ -824,18 +744,40 @@ class HistoryMixin:
             entry = selected_entry()
             if entry is None:
                 detail.config(state="normal")
+                clear_sections(detail)
+                detail._document = None
                 detail.delete("1.0", "end")
                 detail.insert("1.0", i18n.get(
-                    "history.load_failed" if entries is None else "history.no_match"))
+                    "history.load_failed" if state["failed"] else "history.no_match"))
                 detail.config(state="disabled")
-                return
-            self._render_history_detail(detail, entry)
+            else:
+                self._render_history_detail(detail, entry)
+            if v2:
+                multiple = bool(detail._document and detail._document.multiple)
+                if multiple != getattr(detail, "_multiple", False):
+                    detail._multiple = multiple
+                    label = i18n.get("result.copy_all" if multiple else "history.copy_result")
+                    if hasattr(copy_btn, "_chip_set"):
+                        copy_btn._chip_set(label)
+                    else:
+                        copy_btn.configure(text=label)
+                    more_menu.entryconfigure(0, label=i18n.get(
+                        "result.bilingual_main" if multiple else "history.copy_bilingual"))
+                    if multiple:
+                        more_menu.insert_command(1, label=i18n.get("result.bilingual_all"),
+                                                 command=lambda: copy_bilingual(True))
+                    else:
+                        more_menu.delete(1)
 
         def refresh_list(*_args):
             current = selected_entry()
             shown = _tr.filter_history_entries(
                 state["all"], search_var.get(),
                 kind_by_label.get(filter_var.get(), "all"))
+            if shown and shown == state["shown"]:
+                set_status(i18n.get("history.matches_count").format(
+                    shown=len(shown), total=len(state["all"])))
+                return
             state["shown"] = shown
             hlist.render(shown)
             if not shown:
@@ -848,7 +790,24 @@ class HistoryMixin:
                 shown=len(shown), total=len(state["all"])))
             show_detail()
 
+        def reload_history():
+            try:
+                fresh = _tr.load_history(strict=True)
+            except _tr.HistoryReadError:
+                state["failed"] = True
+                set_status(i18n.get("history.refresh_failed"), theme["status_err"])
+                if not state["shown"]:
+                    show_detail()
+                return
+            state.update(all=_history_rows(fresh), failed=False)
+            refresh_list()
+
+        win._reload_history = reload_history
+
         def do_clear():
+            if state["failed"]:
+                set_status(i18n.get("history.refresh_failed"), theme["status_err"])
+                return
             if not state["all"]:
                 return
             if not messagebox.askokcancel(
@@ -862,27 +821,29 @@ class HistoryMixin:
             refresh_list()
             set_status(i18n.get("history.cleared"), theme["status_ok"])
 
-        def copy_output():
-            entry = selected_entry()
-            if entry is None:
-                return
-            if self._copy_text_content(entry.get("output", "")):
+        def copy_text(content):
+            if self._copy_text_content(content):
                 set_status(i18n.get("history.copied_result"), theme["status_ok"])
             else:
                 set_status(i18n.get("history.copy_failed"), theme["status_err"])
 
-        def copy_bilingual():
+        def copy_output():
+            entry = selected_entry()
+            if entry is not None:
+                doc = detail._document
+                copy_text(doc.text if doc else entry.get("output") or "")
+
+        def copy_bilingual(include_all=False):
             entry = selected_entry()
             if entry is None:
                 return
             source = (entry.get("input") or "").strip()
             output = (entry.get("output") or "").strip()
-            source_label = i18n.partial_label(
-                i18n.get("result.source_label"), source, entry.get("original_length"))
-            payload = output if not source else (
-                f"{source_label}:\n{source}\n\n"
-                f"{i18n.get('result.output_label')}:\n{output}"
-            )
+            doc = detail._document
+            if doc:
+                output = doc.text if include_all else doc.primary.text
+            payload = self._bilingual_text(source, output, entry.get("original_length"),
+                                           include_all=include_all)
             if self._copy_text_content(payload):
                 set_status(i18n.get("history.copied_bilingual"), theme["status_ok"])
             else:
@@ -905,11 +866,9 @@ class HistoryMixin:
 
         def hist_btn(text_, cmd, danger=False):
             if v2 and ccv2 is not None:
-                # v2: soft translucent pills matching the result window's
-                # 复制 / 操作 buttons, sized to a shared min width so the row
-                # stays tidy. Destructive intent (清空) reads from its label +
-                # the red status feedback, so all four share one calm style.
-                return self._v2_soft_button(bottom, text_, cmd, min_w=min_w)
+                primary = text_ == i18n.get("history.copy_result")
+                return self._v2_soft_button(bottom, text_, cmd, min_w=min_w,
+                                            primary=primary, ghost=not primary)
             hover = theme["btn_close_active"] if danger else theme["btn_active"]
             hover_fg = "#ffffff" if danger else theme["settings_fg"]
             return self._pill_button(
@@ -951,10 +910,27 @@ class HistoryMixin:
                 finally:
                     more_menu.grab_release()
 
+            copy_btn = hist_btn(i18n.get("history.copy_result"), copy_output)
+            copy_btn.pack(side="right", pady=(4, 8))
+            detail._copy_sections = True
+            bind_copy_menu(detail, copy_text)
             more_btn = hist_btn(i18n.get("history.more"), show_more)
-            more_btn.pack(side="right", pady=(4, 12))
-            hist_btn(i18n.get("history.copy_result"), copy_output).pack(
-                side="right", padx=(0, btn_gap), pady=(4, 12))
+            more_btn.pack(side="right", padx=(0, btn_gap), pady=(4, 8))
+            win._history_list = hlist
+            win._history_search = search
+            win._history_detail = detail
+            search.bind("<Down>", lambda _e: hlist.move(1))
+            search.bind("<Up>", lambda _e: hlist.move(-1))
+
+            def open_detail(_event):
+                if selected_entry() is not None:
+                    detail.focus_set()
+                    detail.yview_moveto(0)
+                return "break"
+
+            hlist.cv.bind("<Return>", open_detail)
+            search.bind("<Return>", open_detail)
+            detail.bind("<Left>", lambda _e: (hlist.cv.focus_set(), "break")[1])
         else:
             btn_gap = 8
             btn_edge = 16
@@ -967,6 +943,7 @@ class HistoryMixin:
             hist_btn(i18n.get("history.copy_result"), copy_output).pack(
                 side="right", padx=(0, btn_gap), pady=(4, 12))
 
+        status.pack(side="left", padx=(0, 8), pady=(4, 12))
         hlist.bind_select(show_detail)
         win.bind("<ButtonPress-1>", on_window_click, add="+")
         search_wrap.bind("<Button-1>", focus_search, add="+")
@@ -979,7 +956,7 @@ class HistoryMixin:
         sync_search_adornment()
         refresh_list()
         win.bind("<Escape>", lambda e: win.destroy())
-        win.bind("<Control-f>", lambda e: (focus_search(), "break"))
+        win.bind("<Control-f>", focus_search)
 
     # ---------- History window ----------
     def open_history(self):
@@ -988,15 +965,12 @@ class HistoryMixin:
     def _open_history(self):
         import translator as _tr
         if self.history_win and tk.Toplevel.winfo_exists(self.history_win):
+            self.history_win._reload_history()
             self._bring_to_front(self.history_win)
             return
 
         FONT = "Microsoft YaHei UI"
 
-        # v2 skin: when the UI_V2 flag is on AND the renderer is available, hand
-        # the builders a palette-derived colour map (self._v2_window_theme) and
-        # branch the structural bits (brand badge, gradient title, ghost close,
-        # soft-pill actions). Legacy is byte-for-byte untouched otherwise.
         v2on = self._v2_popup_on()
         scale = self._ui_scale() if v2on else 1.0
         if v2on:

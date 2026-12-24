@@ -21,6 +21,7 @@ from tkinter import ttk
 from tkinter import font as tkfont
 
 import i18n
+from cc_app_sections import text_index
 from win32util import get_monitor_rect
 
 from cc_core import (
@@ -58,48 +59,103 @@ class QuickInputMixin:
         win = tk.Toplevel(parent or self.root)
         self._length_review_win = win
         win.withdraw()
+        v2 = win._v2 = self._v2_popup_on()
+        win._v2_resizable = False
+        if v2:
+            win.overrideredirect(True)
         self._apply_taskbar_identity(win, i18n.get("length.title"))
         if parent is not None:
             win.transient(parent)
-        v2 = self._v2_popup_on()
         t = self._v2_window_theme() if v2 else self.theme
         bg, fg = t["settings_bg"], t["settings_fg"]
-        win.configure(bg=bg)
-        w, h, x, y = self._scaled_centered_box(560, 340)
-        win.geometry(f"{w}x{h}+{x}+{y}")
-        win.minsize(min(w, 420), min(h, 240))
-        hint = tk.Label(win, bg=bg, fg=fg, anchor="w", justify="left",
-                        wraplength=w - 40, font=("Microsoft YaHei UI", 10))
-        hint.pack(fill="x", padx=16, pady=12)
-        footer = tk.Frame(win, bg=bg)
-        footer.pack(side="bottom", fill="x", padx=16, pady=12)
-        field = tk.Frame(win, bg=bg)
-        field.pack(fill="both", expand=True, padx=16)
-        editor = tk.Text(field, wrap="word", undo=True, relief="flat", padx=10, pady=8,
-                         bg=t["list_bg"], fg=fg, insertbackground=fg,
-                         selectbackground=t["sel_bg"], font=("Microsoft YaHei UI", 11))
-        scroll = ttk.Scrollbar(field, orient="vertical", command=editor.yview)
-        scroll.pack(side="right", fill="y")
-        editor.configure(yscrollcommand=scroll.set)
-        editor.pack(fill="both", expand=True)
-        editor.insert("1.0", text)
-        editor.edit_reset()
-        win._editor = editor
+        scale = self._ui_scale() if v2 else 1.0
+        pad = round(16 * scale)
+        w, h, x, y = self._scaled_centered_box(616, 424) if v2 else self._scaled_centered_box(560, 340)
 
         def close():
             self._length_review_win = None
             win.destroy()
+            if parent is not None and parent.winfo_exists():
+                parent._quick_input_text.focus_set()
+
+        if v2:
+            card = self._rounded_shell(win, V2_CORNER_RADIUS, bg, t["popup_border"])
+            header = tk.Frame(card, bg=bg)
+            header.pack(fill="x", padx=pad, pady=(round(9 * scale), round(6 * scale)))
+            self._v2_brand_header(
+                header, win, title=i18n.get("length.title"), subtitle=None,
+                bg=bg, hint=t["popup_hint"], accent=t["accent"], font="Microsoft YaHei UI",
+                scale=scale, cache_tag="length", on_close=close)
+            win._count = tk.Label(header, bg=bg, fg=t["popup_hint"], font=("Segoe UI", 10))
+            win._count.pack(side="right", padx=pad)
+        else:
+            card = win
+            win.configure(bg=bg)
+            win.geometry(f"{w}x{h}+{x}+{y}")
+            win.minsize(min(w, 420), min(h, 240))
+        hint = tk.Label(card, bg=bg, fg=fg, anchor="w", justify="left",
+                        wraplength=w - 4 * pad, font=("Microsoft YaHei UI", 10))
+        hint.pack(fill="x", padx=pad, pady=(0 if v2 else 12, round(10 * scale)))
+        footer = tk.Frame(card, bg=bg)
+        footer.pack(side="bottom", fill="x", padx=pad, pady=round(12 * scale))
+        if v2:
+            field, editor = self._v2_editor(card, t, 11, scale, multiline=True)
+            field.pack(fill="both", expand=True, padx=pad)
+            dark = self._v2_palette()["is_dark"]
+            editor.tag_configure("omitted", background="#513b25" if dark else "#fff0cd",
+                                 foreground="#ffe0a6" if dark else "#744109")
+            editor.tag_raise("sel")
+
+            def jump_to_cutoff():
+                editor.tag_remove("sel", "1.0", "end")
+                editor.mark_set("insert", "omitted.first")
+                editor.see("insert")
+                editor.focus_set()
+
+            win._jump = self._v2_soft_button(
+                footer, i18n.get("length.jump"), jump_to_cutoff, ghost=True)
+        else:
+            field = tk.Frame(card, bg=bg)
+            field.pack(fill="both", expand=True, padx=pad)
+            editor = tk.Text(field, wrap="word", undo=True, relief="flat", padx=10, pady=8,
+                             bg=t["list_bg"], fg=fg, insertbackground=fg,
+                             selectbackground=t["sel_bg"], font=("Microsoft YaHei UI", 11))
+            scroll = ttk.Scrollbar(field, orient="vertical", command=editor.yview)
+            scroll.pack(side="right", fill="y")
+            editor.configure(yscrollcommand=scroll.set)
+            editor.pack(fill="both", expand=True)
+        editor.insert("1.0", text)
+        editor.edit_reset()
+        win._editor = editor
 
         def update_hint(_event=None):
             if _event is not None and not editor.edit_modified():
                 return
             editor.edit_modified(False)
-            total = len(editor.get("1.0", "end-1c").strip())
+            raw = editor.get("1.0", "end-1c")
+            total = len(raw.strip())
             limit = self._text_limit()
+            over = total > limit > 0
             key = ("length.invalid" if limit <= 0 else
                    "length.review" if total > limit else "length.ready")
+            if v2:
+                win._count.configure(text=f"{total:,} / {limit:,}",
+                                     fg=t["status_err"] if over else t["popup_hint"])
+                editor.tag_remove("omitted", "1.0", "end")
+                if over:
+                    key = "length.omitted"
+                    # Preserve the dispatch boundary even for astral characters
+                    # on Tk 8.6, where columns are measured in UTF-16 units.
+                    cutoff = text_index(editor, raw, len(raw) - len(raw.lstrip()) + limit)
+                    editor.tag_add("omitted", cutoff, "end-1c")
+                    if not win._jump.winfo_manager():
+                        win._jump.pack(side="left")
+                else:
+                    win._jump.pack_forget()
+                    if not total:
+                        key = "quick_input.empty"
             hint.config(text=i18n.get(key).format(total=total, limit=limit),
-                        fg=t["status_err"] if limit <= 0 else fg)
+                        fg=t["status_err"] if limit <= 0 else t["popup_hint"])
             label = (i18n.get("length.prefix").format(limit=limit)
                      if total > limit > 0 else i18n.get("quick_input.translate"))
             if label != win._translate.cget("text"):
@@ -121,7 +177,7 @@ class QuickInputMixin:
 
         if v2:
             win._translate = self._v2_soft_button(
-                footer, i18n.get("quick_input.translate"), submit, grad=True)
+                footer, i18n.get("quick_input.translate"), submit, primary=True)
             win._cancel = self._v2_soft_button(footer, i18n.get("ui.cancel"), close)
         else:
             win._translate = ttk.Button(footer, command=submit)
@@ -132,24 +188,49 @@ class QuickInputMixin:
         win.bind("<Escape>", lambda _e: close())
         win.protocol("WM_DELETE_WINDOW", close)
         update_hint()
-        win.deiconify()
-        self._bring_to_front(win)
+        if v2:
+            self._reveal_rounded_window(win, w, h, x, y)
+        else:
+            win.deiconify()
+            self._bring_to_front(win)
         win.grab_set()
         editor.focus_set()
 
-    def _v2_field_photo(self, w, h, radius, pal, scale, focused):
-        """Bake the glowing input field at (w, h) as a PhotoImage, returning
-        ``(photo, inset)`` where ``inset`` is the transparent glow margin the
-        Text should sit inside. Cached per (w, h, focused) via _v2_photo. The
-        inset is generous so the violet bloom fully fades to transparent inside
-        the image instead of being clipped at the edge (which showed a hard
-        line)."""
-        inset = ccv2.scaled(20, scale)
-        photo = self._v2_photo(
-            ("qi_field", int(w), int(h), round(scale, 2), bool(focused)),
-            lambda: ccv2.bake_input_field(w, h, radius, pal, scale, focused,
-                                          inset=inset)[0])
-        return photo, inset
+    def _v2_editor(self, parent, theme, font_size, scale, *, multiline=False):
+        pal = self._v2_palette()
+        bg = ccv2.rgb_to_hex(pal["field"])
+        pad = ccv2.scaled(12, scale)
+        canvas = tk.Canvas(parent, bg=theme["settings_bg"], width=1, height=1,
+                           bd=0, highlightthickness=0, takefocus=0)
+        frame = tk.Frame(canvas, bg=bg)
+        slot = canvas.create_window(pad, pad, anchor="nw", window=frame)
+        editor = tk.Text(frame, wrap="word", undo=True, width=1, height=1,
+                         bg=bg, fg=theme["fg"], bd=0, relief="flat",
+                         highlightthickness=0, padx=0, pady=0,
+                         font=("Microsoft YaHei UI", font_size),
+                         insertbackground=theme["fg"], selectbackground=theme["sel_bg"])
+        editor.pack(fill="both", expand=True)
+        if multiline:
+            self._auto_text_scrollbar(editor)
+        canvas.configure(height=editor.winfo_reqheight() + 2 * pad)
+
+        def paint(_event=None):
+            width, height = canvas.winfo_width(), canvas.winfo_height()
+            if min(width, height) <= 2:
+                return
+            focused = editor.focus_displayof() == editor
+            img, _ = ccv2.bake_input_field(width, height, round(8 * scale), pal,
+                                           scale, focused, inset=0)
+            canvas._field_photo = ccv2.to_photo(img, master=canvas)
+            canvas.delete("field")
+            canvas.create_image(0, 0, anchor="nw", image=canvas._field_photo, tags="field")
+            canvas.tag_lower("field")
+            canvas.itemconfigure(slot, width=max(1, width - 2 * pad), height=max(1, height - 2 * pad))
+
+        canvas.bind("<Configure>", paint)
+        editor.bind("<FocusIn>", paint)
+        editor.bind("<FocusOut>", paint)
+        return canvas, editor
 
     def _apply_ime_composition_font(self, widget, family, point_size):
         """Best-effort override for Windows IME pre-edit font on this widget.
@@ -253,21 +334,12 @@ class QuickInputMixin:
         accent = t["accent"]
         FONT = "Microsoft YaHei UI"
 
-        # v2 dark-launch skin: when the UI_V2 flag is on AND the renderer is
-        # available, reskin to the deep-navy palette (gradient title + gradient
-        # Translate pill + violet input field). Legacy is untouched otherwise.
         v2on = self._v2_popup_on()
         scale = self._ui_scale() if v2on else 1.0
         if v2on:
-            pal = self._v2_palette()
-            v2c = self._v2_tk_colors()
-            bg = v2c["panel"]
-            border = v2c["border"]
-            hint = v2c["hint"]
-            accent = v2c["accent"]
-            fg = ccv2.rgb_to_hex(pal["fg"])
-            field_bg = ccv2.rgb_to_hex(pal["field"])
-            field_frame_bg = ccv2.rgb_to_hex(pal["field_brd"])
+            t = self._v2_window_theme()
+            bg, fg = t["settings_bg"], t["settings_fg"]
+            border, hint, accent = t["popup_border"], t["popup_hint"], t["accent"]
         else:
             field_bg = t["list_bg"]
             field_frame_bg = border
@@ -292,47 +364,26 @@ class QuickInputMixin:
         card = self._rounded_shell(win, _radius, bg, border)
 
         bar = tk.Frame(card, bg=bg, bd=0, highlightthickness=0)
-        bar.pack(fill="x", padx=12, pady=(12, 6))
-        # v2: align the logo's left edge with the input field's rounded-left
-        # (the field is inset by ~this margin inside its canvas), so the icon,
-        # the field box and the footer text all share one left column.
-        field_inset = ccv2.scaled(15, scale) if (v2on and ccv2 is not None) else 0
-        if v2on and ccv2 is not None:
-            logo_img = self._v2_logo_image(22) or self._v2_badge_image(24)
+        pad = round(16 * scale) if v2on else 12
+        bar.pack(fill="x", padx=pad, pady=(round(9 * scale), round(8 * scale)))
+        title_text = i18n.get("quick_input.title")
+        if v2on:
+            self._v2_brand_header(
+                bar, win, title=title_text, subtitle=None, bg=bg, hint=hint,
+                accent=accent, font=FONT, scale=scale, cache_tag="quick_input")
         else:
             logo_img = self._logo_image(18)
-        drag_targets = [bar]
-        if logo_img:
-            logo_lbl = tk.Label(bar, image=logo_img, bg=bg, bd=0,
-                                highlightthickness=0)
-            logo_lbl.image = logo_img
-            logo_lbl.pack(side="left", padx=(field_inset, 8), anchor="center")
-            drag_targets.append(logo_lbl)
-        title_text = i18n.get("quick_input.title")
-        title_img = None
-        if v2on and ccv2 is not None:
-            # v2: the tri-colour brand gradient title (an image, not a glyph).
-            title_img = self._v2_photo(
-                ("qi_title", title_text, round(scale, 2)),
-                lambda: ccv2.gradient_text(
-                    title_text, ccv2.load_font("bold", 13, scale)))
-        if title_img is not None:
-            title_lbl = tk.Label(bar, image=title_img, bg=bg, bd=0,
-                                 highlightthickness=0)
-            title_lbl.image = title_img
-        else:
+            drag_targets = [bar]
+            if logo_img:
+                logo_lbl = tk.Label(bar, image=logo_img, bg=bg, bd=0,
+                                    highlightthickness=0)
+                logo_lbl.image = logo_img
+                logo_lbl.pack(side="left", padx=(0, 8), anchor="center")
+                drag_targets.append(logo_lbl)
             title_lbl = tk.Label(bar, text=title_text, bg=bg,
                                  fg=accent, font=(FONT, 11, "bold"))
-        # Header is now just logo + title (the usage hint moved to the footer,
-        # left of the Translate button, so it's less prominent); centre-anchor
-        # both so the icon and title share one vertical centre.
-        title_lbl.pack(side="left", anchor="center")
-        drag_targets.append(title_lbl)
-        if v2on and ccv2 is not None:
-            close_btn = self._v2_ghost_button(
-                bar, lambda: win.destroy(), icon="close", danger=True)
-            close_btn.pack(side="right")
-        else:
+            title_lbl.pack(side="left", anchor="center")
+            drag_targets.append(title_lbl)
             close_btn = tk.Label(bar, text="✕", bg=bg, fg=hint,
                                  font=(FONT, 11), cursor="hand2", padx=6)
             close_btn.pack(side="right")
@@ -340,84 +391,20 @@ class QuickInputMixin:
             close_btn.bind("<Enter>",
                            lambda e: close_btn.config(fg=t["status_err"]))
             close_btn.bind("<Leave>", lambda e: close_btn.config(fg=hint))
-        self._make_draggable(tuple(drag_targets), win)
-        # Legacy shows a hairline under the header; v2 drops it (the concept has
-        # no divider between the title row and the input field).
-        if not v2on:
+            self._make_draggable(tuple(drag_targets), win)
             tk.Frame(card, bg=border, height=1).pack(fill="x", padx=16)
 
         body = tk.Frame(card, bg=bg, bd=0, highlightthickness=0)
-        body.pack(fill="both", expand=True, padx=12, pady=(2, 2))
+        body.pack(fill="both", expand=True, padx=pad, pady=(2, 2))
 
         # Keep quick-input font aligned with app font settings to avoid an
         # oversized editor, while keeping a readable lower bound.
         editor_font_size = max(10, int(self.cfg[CFG.FONT_SIZE]))
 
-        if v2on and ccv2 is not None:
-            # v2: a single-line glowing input field. The violet glow + rounded
-            # dark fill + hairline are baked onto a Canvas (brighter on focus);
-            # the Text sits inside via create_window so no ugly scrollbar shows.
-            panel_rgb = ccv2.hex_to_rgb(bg)
-            editor_bg = ccv2.rgb_to_hex(ccv2.over(pal["field"], panel_rgb))
-            # Field canvas is taller than the visible box so the violet bloom
-            # (baked with a transparent inset) fades fully inside the image — no
-            # hard clip line at the canvas top/bottom. The visible box is a
-            # rounded RECTANGLE (small radius vs height), not a stadium pill, to
-            # match the concept.
-            field_h = ccv2.scaled(88, scale)
-            radius = ccv2.scaled(9, scale)
-            fcanvas = tk.Canvas(body, bg=bg, bd=0, highlightthickness=0,
-                                height=field_h)
-            # No expand: the window is sized to content (below), so the field
-            # sits at its natural height with no vertical slack to centre into.
+        if v2on:
+            fcanvas, editor = self._v2_editor(body, t, editor_font_size, scale)
             fcanvas.pack(fill="x")
-            editor = tk.Text(
-                fcanvas, bg=editor_bg, fg=fg, wrap="none", relief="flat", bd=0,
-                width=1, height=1, padx=0, pady=0,
-                font=(FONT, editor_font_size), highlightthickness=0,
-                insertbackground=fg, selectbackground=t["sel_bg"])
             win._quick_input_text = editor
-            state = {"w": 0, "focused": False, "win": None}
-
-            def _paint_field(_e=None):
-                w = fcanvas.winfo_width()
-                if w <= 1:
-                    return
-                if w == state["w"] and _e is not None:
-                    return
-                state["w"] = w
-                # Bake fresh for this width/focus (cache keyed on both).
-                photo, inset = self._v2_field_photo(
-                    w, field_h, radius, pal, scale, state["focused"])
-                fcanvas._field_photo = photo
-                fcanvas.delete("field")
-                if photo is not None:
-                    fcanvas.create_image(0, 0, image=photo, anchor="nw",
-                                         tags="field")
-                pad_x = ccv2.scaled(12, scale)
-                tx = inset + pad_x
-                tw = max(1, w - 2 * tx)
-                if state["win"] is None:
-                    state["win"] = fcanvas.create_window(
-                        tx, field_h // 2, window=editor, anchor="w", width=tw)
-                else:
-                    fcanvas.coords(state["win"], tx, field_h // 2)
-                    fcanvas.itemconfig(state["win"], width=tw)
-                fcanvas.tag_lower("field")
-
-            def _focus_in(_e=None):
-                state["focused"] = True
-                state["w"] = 0
-                _paint_field()
-
-            def _focus_out(_e=None):
-                state["focused"] = False
-                state["w"] = 0
-                _paint_field()
-
-            fcanvas.bind("<Configure>", _paint_field, add="+")
-            editor.bind("<FocusIn>", _focus_in, add="+")
-            editor.bind("<FocusOut>", _focus_out, add="+")
         else:
             editor_shell = tk.Frame(body, bg=field_frame_bg, bd=0,
                                     highlightthickness=0)
@@ -447,22 +434,19 @@ class QuickInputMixin:
         editor.bind("<Button-1>", _sync_ime_font, add="+")
 
         bottom = tk.Frame(card, bg=bg, bd=0, highlightthickness=0)
-        # Align the footer with the field's glowing rim: pad it by the same inset
-        # as the field, so the usage hint (left) starts at the field's left edge
-        # and 翻译's right edge lines up with the field's right edge.
-        _foot_pad = (16 + field_inset) if (v2on and ccv2 is not None) else 16
+        _foot_pad = pad if v2on else 16
         bottom.pack(side="bottom", fill="x", padx=_foot_pad,
                     pady=(6, 12) if v2on else (6, 14))
 
         # One label serves double duty: the subtle usage hint by default, and the
         # red "please enter text" error on an empty submit (reverting as soon as
         # the user types). Kept small + dim so it never competes with the field.
-        hint_text = i18n.get("quick_input.hint")
+        first_use = not getattr(self, "_quick_input_introduced", False)
+        hint_text = i18n.get("quick_input.hint" if first_use else "quick_input.hint_short")
         info_lbl = tk.Label(
             bottom, text=hint_text if v2on else "", bg=bg,
             fg=hint if v2on else t["status_err"], anchor="w",
             font=(FONT, 8) if v2on else (FONT, 9))
-        info_lbl.pack(side="left", fill="x", expand=True, padx=(0, 10))
         status = info_lbl  # legacy code paths below reference `status`
         win._quick_input_hint = info_lbl
 
@@ -496,22 +480,9 @@ class QuickInputMixin:
             editor.bind("<Key>", _reset_info, add="+")
 
         translate_text = i18n.get("quick_input.translate")
-        pill_img = None
-        if v2on and ccv2 is not None:
-            # v2: a brand-gradient filled pill (image), matching the result
-            # popup's accent action. Transparent rounded corners blend onto the
-            # navy footer.
-            pill_img = self._v2_photo(
-                ("qi_translate", translate_text, round(scale, 2)),
-                lambda: ccv2.gradient_pill(
-                    translate_text, ccv2.load_font("bold", 10, scale), pal,
-                    grad=True, px=20, py=7, scale=scale))
-        if pill_img is not None:
-            submit_btn = tk.Button(
-                bottom, image=pill_img, command=submit, bg=bg,
-                activebackground=bg, relief="flat", bd=0, highlightthickness=0,
-                cursor="hand2", takefocus=0)
-            submit_btn.image = pill_img
+        if v2on:
+            submit_btn = self._v2_soft_button(
+                bottom, translate_text, submit, primary=True, min_w=round(92 * scale))
         else:
             submit_btn = self._pill_button(
                 bottom, translate_text, submit,
@@ -520,14 +491,18 @@ class QuickInputMixin:
                 active_bg=accent, active_fg="#ffffff",
                 font=(FONT, 10), padx=20, pady=6)
         submit_btn.pack(side="right")
+        info_lbl.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        if v2on and not first_use:
+            self._make_tooltip(info_lbl, i18n.get("quick_input.hint"))
         win._quick_input_submit_btn = submit_btn
 
         editor.bind("<Control-Return>", submit)
         if v2on:
-            # Single-line field: Enter submits (return "break" so no newline is
-            # inserted). Keep Ctrl+Enter as a compatible alternate shortcut.
             editor.bind("<Return>", submit)
-        editor.bind("<Escape>", lambda e: win.destroy())
+            def newline(_event):
+                editor.tk.call("tk::TextInsert", editor, "\n")
+                return "break"
+            editor.bind("<Shift-Return>", newline)
         win.bind("<Escape>", lambda e: win.destroy())
 
         if v2on:
@@ -554,5 +529,26 @@ class QuickInputMixin:
                 QUICK_INPUT_WINDOW_W, QUICK_INPUT_WINDOW_H, min_w=420,
                 min_h=260)
         self._reveal_rounded_window(win, w, h, x, y)
+        if v2on:
+            self._quick_input_introduced = True
+            initial = fcanvas.winfo_reqheight()
+            line_height = tkfont.Font(font=editor.cget("font")).metrics("linespace")
+
+            def fit_draft(_event):
+                if not editor.edit_modified():
+                    return
+                editor.edit_modified(False)
+                count = editor.count("1.0", "end", "displaylines")
+                lines = max(1, min(6, count[0] if count else 1))
+                extra = min((lines - 1) * line_height, max(0, mon_h - 40 - h))
+                if initial + extra != fcanvas.winfo_reqheight():
+                    fcanvas.configure(height=initial + extra)
+                    cx, cy = self._window_xy(win)
+                    cx, cy = self._clamp_to_monitor(cx, cy, w, h + extra, ref=(cx, cy))
+                    self._record_v2_size(win, w, h + extra)
+                    win.geometry(f"{w}x{h + extra}+{cx}+{cy}")
+                editor.see("insert")
+
+            editor.bind("<<Modified>>", fit_draft)
         editor.focus_set()
         self.root.after(0, _sync_ime_font)

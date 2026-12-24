@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import struct
@@ -441,6 +442,128 @@ class TestBrandedLauncher(unittest.TestCase):
                 finally:
                     process.communicate(input=b"x", timeout=15)
                 self.assertEqual(process.returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows launcher only")
+    def test_preview_profiles_keep_installed_process_image_and_restart_target(self):
+        import cc_launcher
+        cc = tr._cc_update
+        probe = (
+            "import sys,json;from pathlib import Path;"
+            f"sys.path.insert(0,{tr.APP_DIR!r});"
+            "import cc_update as u,cc_launcher as launcher;"
+            "print(json.dumps([launcher.running_launcher(),u.ensure_branded_launcher(),"
+            "u.DATA_DIR,u.STARTMENU_LNK,u.STARTUP_LNK,u.is_git_deploy()]))")
+        with tempfile.TemporaryDirectory(prefix="CC trial ' ") as tmp:
+            installed = Path(tmp, "installed", cc.APP_NAME)
+            host = cc_launcher.ensure_branded_launcher(
+                cc.PYTHONW, installed, "5.7.1", cc.ICON_PATH)
+            original = {f: (f.stat().st_mtime_ns, f.read_bytes()) for f in installed.iterdir()}
+            appdata = os.environ.get("APPDATA")
+            with unittest.mock.patch.object(cc, "LAUNCHER_DIR", str(installed)):
+                for name in ("first", "second"):
+                    profile = Path(tmp, name)
+                    profile.mkdir()
+                    executable, env = cc.preview_launch(profile)
+                    self.assertEqual(executable, host)
+                    self.assertEqual(os.environ.get("APPDATA"), appdata)
+                    with self._without_error_dialogs():
+                        result = subprocess.run(
+                            [executable, "-B", "-c", probe], env=env,
+                            cwd=tmp, timeout=15, capture_output=True,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    actual, restart, data, menu, startup, updates = json.loads(result.stdout)
+                    self.assertEqual((Path(actual), Path(restart)), (Path(host), Path(host)))
+                    self.assertEqual(Path(data), profile / cc.APP_NAME)
+                    self.assertTrue(all(Path(p).is_relative_to(profile) for p in (menu, startup)))
+                    self.assertFalse(updates)
+                    self.assertFalse(list(profile.rglob("CCTranslate.exe*")))
+            self.assertEqual(original, {
+                f: (f.stat().st_mtime_ns, f.read_bytes()) for f in installed.iterdir()})
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows launcher only")
+    def test_preview_rejects_shared_data_or_incompatible_runtime_without_repair(self):
+        import cc_launcher
+        cc = tr._cc_update
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp, cc.APP_NAME)
+            separate = Path(tmp, "trial")
+            separate.mkdir()
+            with unittest.mock.patch.object(cc, "LAUNCHER_DIR", str(installed)):
+                with self.assertRaises(OSError):
+                    cc.preview_launch(separate)
+                self.assertFalse(installed.exists())
+                host = cc_launcher.ensure_branded_launcher(
+                    cc.PYTHONW, installed, "5.7.1", cc.ICON_PATH)
+                for root in (tmp, installed):
+                    with self.assertRaisesRegex(ValueError, "separate"):
+                        cc.preview_launch(root)
+                binding = Path(host + ".runtime")
+                binding.write_bytes(b"another environment")
+                with self.assertRaisesRegex(OSError, "Python environment"):
+                    cc.preview_launch(separate)
+                self.assertEqual(binding.read_bytes(), b"another environment")
+                self.assertFalse(list(separate.iterdir()))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows launcher only")
+    def test_locked_icon_refresh_reuses_only_verified_host_for_updates_and_shortcuts(self):
+        import cc_launcher
+        cc = tr._cc_update
+        with tempfile.TemporaryDirectory() as tmp:
+            host = cc_launcher.ensure_branded_launcher(
+                cc.PYTHONW, tmp, "5.7.1", tr.ICON_PATH_DARK)
+            with unittest.mock.patch.object(cc, "LAUNCHER_DIR", tmp), \
+                    unittest.mock.patch.object(cc, "ICON_PATH", tr.ICON_PATH_LIGHT), \
+                    unittest.mock.patch.object(cc, "version_string", return_value="5.7.2"), \
+                    unittest.mock.patch.object(cc, "_log") as log, \
+                    unittest.mock.patch.object(os, "replace", side_effect=PermissionError("locked")), \
+                    unittest.mock.patch.object(subprocess, "Popen"), \
+                    unittest.mock.patch.object(subprocess, "run") as run:
+                cc._spawn_relauncher(pid=999999, data_dir=tmp)
+                waiter = Path(tmp, "_relaunch.ps1").read_text(encoding="utf-8")
+                self.assertIn(f"Start-Process -FilePath {cc._ps_squote(host)}", waiter)
+                cc._create_shortcut(os.path.join(tmp, "CC Translate.lnk"))
+                self.assertIn(f"$l.TargetPath = {cc._ps_squote(host)}", run.call_args.args[0][-1])
+                self.assertEqual(log.call_count, 2)
+                Path(host + ".runtime").write_bytes(b"incorrect binding")
+                self.assertIsNone(cc.ensure_branded_launcher())
+                self.assertEqual(log.call_args.args[0], "verify_existing_launcher")
+
+    def test_preview_command_keeps_data_disposable_and_never_starts_via_pythonw(self):
+        from tools import preview_windows
+        cc = tr._cc_update
+        with unittest.mock.patch.object(cc, "_existing_branded_launcher",
+                                        return_value="CCTranslate.exe"), \
+                unittest.mock.patch.object(subprocess, "call", return_value=0) as launch:
+            self.assertEqual(preview_windows.main([]), 0)
+            self.assertEqual(launch.call_args.args[0], ["CCTranslate.exe", "-B", cc.SCRIPT_PATH])
+            env = launch.call_args.kwargs["env"]
+            self.assertEqual(env[cc.PREVIEW_ENV], "1")
+            self.assertFalse(os.path.exists(env["APPDATA"]))
+        with unittest.mock.patch.object(cc, "ISOLATED_PREVIEW", True), \
+                unittest.mock.patch.object(cc, "_running_launcher", return_value=None), \
+                unittest.mock.patch.object(cc, "_ensure_branded_launcher") as provision, \
+                unittest.mock.patch.object(tr, "ensure_startmenu_shortcut") as shortcut:
+            object.__new__(tr.TranslatorApp)._run_startup_tasks()
+            shortcut.assert_not_called()
+            with self.assertRaises(OSError):
+                cc.ensure_branded_launcher()
+            provision.assert_not_called()
+
+    def test_preview_does_not_migrate_legacy_history_or_fall_back_to_checkout(self):
+        import cc_core
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(cc_core, "ISOLATED_PREVIEW", True), \
+                unittest.mock.patch.object(cc_core, "APP_DIR", tmp), \
+                unittest.mock.patch.dict(os.environ, {"APPDATA": tmp}):
+            legacy = Path(tmp, "history.json")
+            legacy.write_bytes(b"[]")
+            with unittest.mock.patch.object(cc_core, "DATA_DIR", cc_core._resolve_data_dir()):
+                self.assertFalse(Path(cc_core._user_data_path(legacy.name)).exists())
+                self.assertTrue(legacy.exists())
+            with unittest.mock.patch.object(os, "makedirs", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    cc_core._resolve_data_dir()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows launcher only")
     def test_shortcut_starts_without_python_path(self):

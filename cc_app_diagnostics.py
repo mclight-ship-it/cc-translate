@@ -1,17 +1,13 @@
 """cc_app_diagnostics — the Diagnostics window for CC Translate.
 
-DiagnosticsMixin holds the ten methods behind the tray's "Diagnostics" entry:
-collecting the environment/backend/login snapshot, formatting it into a summary
-line and a full copyable report, building the themed window, refreshing it on a
-worker thread, copying the report, and retrying the last translation from the
-window.
+The full diagnostic report is local. Only the separately constructed preview
+is copied by the share action.
 
 The pure, GUI-free detection logic (backend inference, endpoint probing, action
 suggestions, log tailing, JSON loading, value redaction) lives in
 ``diagnostics.py`` and is unit-tested there; this module is only the UI/glue
 layer that presents it.
 
-Extracted verbatim from ``TranslatorApp`` in translator.pyw (bodies unchanged).
 Like the other cc_app_* mixins this imports only leaf modules (tkinter, i18n,
 diagnostics, cc_warm, cc_update) and the shared foundation (cc_core); it never
 imports translator.pyw, so there is no import cycle. ``self`` resolves at runtime
@@ -27,7 +23,6 @@ import shutil
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import ttk
 
 import i18n
 
@@ -37,6 +32,7 @@ from diagnostics import (
     infer_claude_backend,
     describe_model_routing,
     build_diagnostics_actions,
+    translation_failure_action,
     probe_base_url,
     tail_text_file,
 )
@@ -100,6 +96,47 @@ def _codex_route_text(route):
         f"diagnostics.codex_stream.route.{mode}")
     reason = route.get("error_code") or route.get("reason")
     return f"{label} ({reason})" if reason else label
+
+
+def _diagnostic_checks(snapshot):
+    """Use known status labels only. Probe output can contain host names and paths."""
+    provider = snapshot.get("selected_provider") or {}
+    key = provider.get("id", "claude_cli")
+    unknown = i18n.get("diagnostics.unknown")
+    name = get_provider_labels().get(key, unknown)
+    if key == "codex_cli":
+        status = provider.get("status") or {}
+        installed = status.get("installed")
+        if status.get("authenticated") is None or status.get("error_code") not in (
+                None, "", "login_required"):
+            connection = i18n.get("diagnostics.summary.backend_unverified")
+        else:
+            connection = i18n.get("diagnostics.summary.link_ready"
+                                  if status["authenticated"]
+                                  else "diagnostics.summary.pending_login")
+    elif key == "claude_cli":
+        installed = (snapshot.get("claude_cli") or {}).get("ok")
+        probe = snapshot.get("endpoint_probe")
+        if probe is not None:
+            connection = i18n.get("diagnostics.available" if probe.get("ok")
+                                  else "diagnostics.unreachable")
+        elif (snapshot.get("login") or {}).get("ok") or (
+                snapshot.get("backend") or {}).get("mode") != "subscription":
+            connection = i18n.get("diagnostics.summary.link_ready")
+        else:
+            connection = i18n.get("diagnostics.summary.pending_login")
+    else:
+        return unknown, unknown, unknown
+    cli = i18n.get("diagnostics.summary.cli_ok" if installed
+                   else "diagnostics.summary.cli_bad")
+    return name, cli, connection
+
+
+def _share_version(value):
+    match = re.fullmatch(
+        r"(?:codex-cli )?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,8})(?: \(Claude Code\))?",
+        value if isinstance(value, str) else "")
+    return match.group(1) if match else i18n.get("diagnostics.unknown")
 
 
 class DiagnosticsMixin:
@@ -256,12 +293,14 @@ class DiagnosticsMixin:
                 advice.append(i18n.get(
                     "diagnostics.action.install_codex"))
             elif (provider_status["authenticated"] is None
-                  or provider_status["error_code"] not in ("", "login_required")):
+                  or provider_status["error_code"] not in (None, "", "login_required")):
                 advice.append(i18n.get(
                     "diagnostics.action.check_codex_backend"))
             elif not provider_status["authenticated"]:
                 advice.append(i18n.get(
                     "diagnostics.action.login_codex"))
+            elif self._last_result_ok is False:
+                advice.append(translation_failure_action(self._last_result_text, codex=True))
         else:
             if backend["mode"] == "agent_maestro":
                 if endpoint_probe and not endpoint_probe["ok"]:
@@ -359,33 +398,32 @@ class DiagnosticsMixin:
         return snapshot
 
     def _diagnostics_summary_text(self, snapshot):
-        provider = snapshot.get("selected_provider", {})
-        if provider.get("id") == "codex_cli":
-            status = provider.get("status") or {}
-            cli = (i18n.get("diagnostics.summary.cli_ok")
-                   if status.get("installed")
-                   else i18n.get("diagnostics.summary.cli_bad"))
-            conn = (i18n.get("diagnostics.summary.link_ready")
-                    if status.get("authenticated")
-                    else i18n.get("diagnostics.summary.pending_login"))
-            if status.get("authenticated") is None or status.get("error_code") not in (
-                    None, "", "login_required"):
-                conn = i18n.get("diagnostics.summary.backend_unverified")
-            stream = _codex_streaming_status_text(
-                provider.get("streaming") or {})
-            return (
-                f"{provider.get('label', 'Codex')} · {cli} · {conn} · {stream}")
-        backend = snapshot["backend"]["label"]
-        cli = (i18n.get("diagnostics.summary.cli_ok")
-               if snapshot["claude_cli"]["ok"]
-               else i18n.get("diagnostics.summary.cli_bad"))
-        if snapshot["endpoint_probe"] is not None:
-            conn = snapshot["endpoint_probe"]["summary"]
-        elif snapshot["login"]["ok"] or snapshot["backend"]["mode"] != "subscription":
-            conn = i18n.get("diagnostics.summary.link_ready")
-        else:
-            conn = i18n.get("diagnostics.summary.pending_login")
-        return f"{backend} · {cli} · {conn}"
+        return " · ".join(_diagnostic_checks(snapshot))
+
+    @staticmethod
+    def _format_diagnostics_share(snapshot):
+        """Build from an allowlist, never from the local report or free-form errors."""
+        name, cli, connection = _diagnostic_checks(snapshot)
+        provider = snapshot.get("selected_provider") or {}
+        codex = provider.get("id") == "codex_cli"
+        info = provider.get("status") if codex else snapshot.get("claude_cli")
+        version = _share_version((snapshot.get("app") or {}).get("version"))
+        cli_version = _share_version((info or {}).get("version"))
+        lines = [
+            f"CC Translate {version} · Windows",
+            f"{i18n.get('diagnostics.model_provider')}: {name}",
+            f"{cli} · {cli_version}",
+            f"{i18n.get('diagnostics.connection')}: {connection}",
+        ]
+        if codex:
+            stream = _codex_streaming_status_text(provider.get("streaming") or {})
+            lines.append(f"{i18n.get('diagnostics.codex_streaming')}: {stream}")
+        dictionary = snapshot.get("local_dictionary") or {}
+        state = ("off" if not dictionary.get("enabled") else
+                 "ready" if dictionary.get("available") else "missing")
+        lines.append(f"{i18n.get('diagnostics.dictionary.status')}: "
+                     f"{i18n.get('diagnostics.share.dictionary.' + state)}")
+        return "\n".join(lines)
 
     def _format_diagnostics_report(self, snapshot):
         backend = snapshot["backend"]
@@ -670,34 +708,49 @@ class DiagnosticsMixin:
         win.destroy()
         self._ocr_from_menu()
 
-    def _apply_diagnostics_report(self, win, summary_text, report):
+    def _show_diagnostics_view(self, win, *, local):
+        win._diag_local = local
+        self._set_diagnostics_button(
+            win._diag_toggle, text=i18n.get("diagnostics.back_to_preview" if local
+                                           else "diagnostics.show_details"),
+            enabled=bool(win._diag_report))
+        win._diag_caption.configure(text=i18n.get(
+            "diagnostics.local_warning" if local else "diagnostics.preview"))
+        content = win._diag_report if local else win._diag_share
+        if not content:
+            content = i18n.get("diagnostics.no_preview" if win._diag_report
+                               else "diagnostics.refreshing")
+        text = win._diag_text
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        text.insert("1.0", content)
+        if not local and win._diag_share:
+            text.tag_add("title", "1.0", "1.end")
+        text.configure(state="disabled")
+        text.yview_moveto(0)
+
+    def _apply_diagnostics_report(self, win, summary_text, report, share, action):
         try:
             if not tk.Toplevel.winfo_exists(win):
                 return
-        except Exception:
+        except tk.TclError:
             return
-        summary = getattr(win, "_diag_summary", None)
-        text = getattr(win, "_diag_text", None)
-        refresh_btn = getattr(win, "_diag_refresh_btn", None)
-        copy_btn = getattr(win, "_diag_copy_btn", None)
-        retry_btn = getattr(win, "_diag_retry_btn", None)
-        theme = getattr(win, "_diag_theme", self.theme)
-        if summary is not None:
-            summary.config(text=summary_text, fg=theme["accent"])
-        if text is not None:
-            text.config(state="normal")
-            text.delete("1.0", "end")
-            text.insert("1.0", report)
-            text.config(state="disabled")
+        theme = win._diag_theme
+        win._diag_summary.config(text=summary_text,
+                                 fg=theme["accent" if share else "status_err"])
+        win._diag_action.configure(text=action)
         win._diag_report = report
+        win._diag_share = share
+        self._show_diagnostics_view(win, local=False)
         self._set_diagnostics_button(
-            refresh_btn, enabled=True, cursor="hand2",
+            win._diag_refresh_btn, enabled=True, cursor="hand2",
             text=i18n.get("diagnostics.redetect"))
         self._set_diagnostics_button(
-            copy_btn, enabled=True, cursor="hand2")
+            win._diag_copy_btn, text=i18n.get("diagnostics.copy"), enabled=bool(share),
+            cursor="hand2" if share else "arrow")
         can_retry = self._can_retry_last_translation()
         self._set_diagnostics_button(
-            retry_btn, enabled=can_retry,
+            win._diag_retry_btn, enabled=can_retry,
             cursor="hand2" if can_retry else "arrow",
             text=(i18n.get("diagnostics.retry_translate")
                   if can_retry else i18n.get("diagnostics.retry_unavailable")))
@@ -711,28 +764,18 @@ class DiagnosticsMixin:
                 return
         except Exception:
             return
-        summary = getattr(win, "_diag_summary", None)
-        text = getattr(win, "_diag_text", None)
-        refresh_btn = getattr(win, "_diag_refresh_btn", None)
-        copy_btn = getattr(win, "_diag_copy_btn", None)
-        retry_btn = getattr(win, "_diag_retry_btn", None)
-        theme = getattr(win, "_diag_theme", self.theme)
-        if summary is not None:
-            summary.config(
-                text=i18n.get("diagnostics.refreshing"),
-                fg=theme["popup_hint"])
-        if text is not None:
-            text.config(state="normal")
-            text.delete("1.0", "end")
-            text.insert("1.0", i18n.get("diagnostics.refreshing"))
-            text.config(state="disabled")
+        win._diag_summary.config(text=i18n.get("diagnostics.refreshing"),
+                                 fg=win._diag_theme["popup_hint"])
+        win._diag_action.configure(text="")
+        win._diag_report = win._diag_share = ""
+        self._show_diagnostics_view(win, local=False)
         self._set_diagnostics_button(
-            refresh_btn, enabled=False, cursor="watch",
+            win._diag_refresh_btn, enabled=False, cursor="watch",
             text=i18n.get("diagnostics.refreshing"))
         self._set_diagnostics_button(
-            copy_btn, enabled=False, cursor="arrow")
+            win._diag_copy_btn, enabled=False, cursor="arrow", text=i18n.get("diagnostics.copy"))
         self._set_diagnostics_button(
-            retry_btn, enabled=False, cursor="watch",
+            win._diag_retry_btn, enabled=False, cursor="watch",
             text=i18n.get("diagnostics.refreshing"))
 
         result_q = queue.Queue()
@@ -744,37 +787,39 @@ class DiagnosticsMixin:
                 result_q.put((
                     self._diagnostics_summary_text(snapshot),
                     self._format_diagnostics_report(snapshot),
+                    self._format_diagnostics_share(snapshot),
+                    snapshot["actions"][0],
                 ))
             except Exception as e:
                 result_q.put((
                     i18n.get("diagnostics.redetect_failed_title"),
                     i18n.get("diagnostics.redetect_failed_detail").format(
                         error_type=type(e).__name__, error=e),
+                    "", i18n.get("diagnostics.check_again"),
                 ))
 
         def poll():
-            try:
-                summary_text, report = result_q.get_nowait()
-            except queue.Empty:
-                try:
-                    if tk.Toplevel.winfo_exists(win):
-                        win.after(80, poll)
-                except Exception:
-                    pass
+            if win._diag_queue is not result_q or not win.winfo_exists():
                 return
-            self._apply_diagnostics_report(win, summary_text, report)
+            try:
+                result = result_q.get_nowait()
+            except queue.Empty:
+                self._window_after(win, 80, poll)
+                return
+            self._apply_diagnostics_report(win, *result)
 
         threading.Thread(target=work, daemon=True).start()
-        win.after(80, poll)
+        self._window_after(win, 80, poll)
 
     def _copy_diagnostics_report(self, win):
-        report = getattr(win, "_diag_report", "") or ""
+        report = getattr(win, "_diag_share", "") or ""
         if not report:
             return
         btn = getattr(win, "_diag_copy_btn", None)
-        if self._copy_text_content(report) and btn is not None:
+        copied = self._copy_text_content(report)
+        if btn is not None:
             self._set_diagnostics_button(
-                btn, text=i18n.get("diagnostics.copied"))
+                btn, text=i18n.get("diagnostics.copied" if copied else "result.copy_failed"))
 
             def restore_label():
                 try:
@@ -786,7 +831,7 @@ class DiagnosticsMixin:
                     getattr(win, "_diag_copy_btn", None),
                     text=i18n.get("diagnostics.copy"))
 
-            win.after(1200, restore_label)
+            self._window_after(win, 1200, restore_label)
 
     def _open_diagnostics(self):
         if self.diagnostics_win and tk.Toplevel.winfo_exists(self.diagnostics_win):
@@ -859,8 +904,17 @@ class DiagnosticsMixin:
         summary = tk.Label(
             summary_wrap, text=i18n.get("diagnostics.refreshing"),
             bg=bg, fg=hint, anchor="w", justify="left",
-            font=(FONT, 9, "bold"))
+            font=(FONT, 11, "bold"))
         summary.pack(fill="x")
+        action = tk.Label(summary_wrap, bg=bg, fg=hint, anchor="w", justify="left",
+                          font=(FONT, 10))
+        action.pack(fill="x", pady=(4, 0))
+
+        def fit_summary(event):
+            for label in (summary, action):
+                label.configure(wraplength=max(1, event.width - 6))
+
+        summary_wrap.bind("<Configure>", fit_summary)
 
         body_bg = t["list_bg"] if v2on else bg
         if v2on:
@@ -898,16 +952,14 @@ class DiagnosticsMixin:
             body_inner = body
         text = tk.Text(
             body_inner, bg=body_bg if v2on else t["bg"], fg=fg,
-            wrap="word", relief="flat", bd=0,
+            wrap="word", relief="flat", bd=0, height=1, width=1,
             padx=16 if v2on else 12, pady=14 if v2on else 10,
-            font=(FONT, 10), highlightthickness=0,
+            font=(FONT, 10), highlightthickness=0, spacing3=round(4 * scale),
             insertwidth=0, selectbackground=t["sel_bg"])
-        scroll = ttk.Scrollbar(
-            body_inner, orient="vertical", style="CC.Vertical.TScrollbar",
-            command=text.yview)
-        text.config(yscrollcommand=scroll.set, state="disabled")
+        text.tag_configure("title", font=(FONT, 10, "bold"), spacing3=round(9 * scale))
+        text.config(state="disabled")
         text.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        self._auto_text_scrollbar(text)
 
         separator = None
         if not v2on:
@@ -920,30 +972,33 @@ class DiagnosticsMixin:
         actions.pack(side="right")
         if separator is not None:
             separator.pack(side="bottom", fill="x", padx=16)
+        view_bar = tk.Frame(card, bg=bg)
+        view_bar.pack(fill="x", padx=40 if v2on else 16, pady=(0, 6))
         body.pack(
             fill="both", expand=True, padx=40 if v2on else 12,
             pady=(0, 14) if v2on else (0, 6))
 
-        def make_button(text_, command, *, primary=False):
+        def make_button(text_, command, *, primary=False, parent=actions):
             if v2on:
-                button = self._v2_soft_button(
-                    actions, text_, command, grad=primary)
-                button.config(takefocus=True)
-                button.bind(
-                    "<FocusIn>",
-                    lambda _event, b=button: b.config(image=b._chip_hover)
-                    if getattr(b, "_chip_enabled", True) else None)
-                button.bind(
-                    "<FocusOut>",
-                    lambda _event, b=button: b.config(image=b._chip_normal))
-                return button
+                return self._v2_soft_button(
+                    parent, text_, command, primary=primary, ghost=parent is view_bar)
             return self._pill_button(
-                actions, text_, command,
+                parent, text_, command,
                 bg=t["list_bg"], fg=fg,
                 hover_bg=t["btn_active"], hover_fg=fg,
                 active_bg=t["list_sel"], active_fg=fg,
                 font=(FONT, 10), padx=18, pady=6)
 
+        toggle = make_button(
+            i18n.get("diagnostics.show_details"),
+            lambda: self._show_diagnostics_view(win, local=not win._diag_local),
+            parent=view_bar)
+        toggle.pack(side="right")
+        caption = tk.Label(view_bar, bg=bg, fg=hint, anchor="w", justify="left",
+                           font=(FONT, 9))
+        caption.pack(side="left", fill="x", expand=True)
+        caption.bind("<Configure>", lambda event: caption.configure(
+            wraplength=max(1, event.width - 6)))
         retry_btn = make_button(
             i18n.get("diagnostics.retry_translate"),
             lambda: self._retry_from_diagnostics(win))
@@ -962,6 +1017,11 @@ class DiagnosticsMixin:
 
         win._diag_summary = summary
         win._diag_summary_wrap = summary_wrap
+        win._diag_action = action
+        win._diag_toggle = toggle
+        win._diag_caption = caption
+        win._diag_local = False
+        win._diag_share = ""
         win._diag_body = body
         win._diag_text = text
         win._diag_refresh_btn = refresh_btn

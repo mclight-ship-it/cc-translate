@@ -28,7 +28,8 @@ class TestPalette(unittest.TestCase):
     def test_dark_and_light_share_required_keys(self):
         required = {"is_dark", "solid", "glow", "glow_hi", "glow_lo",
                     "glass_tint", "glass_border", "border", "fg", "sub",
-                    "hint", "btn", "btn_brd", "field", "panel", "ok", "err"}
+                    "hint", "btn", "btn_brd", "field", "panel", "ok", "err",
+                    "accent", "menu_hover", "rule", "field_brd"}
         for name in ("dark", "light"):
             pal = v2.get_palette(name)
             self.assertTrue(required.issubset(pal),
@@ -301,6 +302,32 @@ class TestConceptPolish(unittest.TestCase):
         self.assertNotEqual(normal.tobytes(), hover.tobytes())
         self.assertNotEqual(hover.getpixel(center)[:3], (255, 255, 255))
 
+    def test_primary_actions_keep_brand_gradient_and_compact_corners(self):
+        for theme in ("light", "dark"):
+            for hover in (False, True):
+                with self.subTest(theme=theme, hover=hover):
+                    options = dict(palette=v2.get_palette(theme), min_w=100, hover=hover)
+                    img = v2.soft_pill(primary=True, **options)
+                    brand = v2.soft_pill(grad=True, **options)
+                    self.assertEqual(img.height, 32)
+                    self.assertEqual(img.size, brand.size)
+                    self.assertGreater(img.getpixel((4, 4))[3], brand.getpixel((4, 4))[3])
+                    middle = img.height // 2
+                    for x in (8, 50, 91):
+                        self.assertEqual(img.getpixel((x, middle)), brand.getpixel((x, middle)))
+                    self.assertLess(img.getpixel((8, middle))[0], img.getpixel((91, middle))[0])
+
+    def test_quick_input_and_copy_use_the_original_violet_and_translucent_wash(self):
+        for theme, accent, wash in (
+                ("dark", (161, 121, 255), (255, 255, 255, 16)),
+                ("light", (124, 92, 246), (36, 48, 92, 28))):
+            pal = v2.get_palette(theme)
+            self.assertEqual(pal["accent"], accent)
+            field, _ = v2.bake_input_field(220, 46, 8, pal, focused=True, inset=0)
+            self.assertEqual(field.getpixel((110, 0))[:3], (150, 130, 255))
+            copy = v2.soft_pill(icon="copy", palette=pal, min_w=100)
+            self.assertEqual(copy.getpixel((8, copy.height // 2)), wash)
+
     def test_danger_soft_pill_is_filled_and_changes_on_hover(self):
         def _luminance(rgb):
             channels = []
@@ -364,6 +391,25 @@ class TestConceptPolish(unittest.TestCase):
         # the two differ.
         self.assertEqual(rest.getpixel((0, 0))[3], 0)
         self.assertNotEqual(rest.tobytes(), hover.tobytes())
+
+    def test_more_dots_are_centered_at_rest_and_on_hover(self):
+        if v2.icon_font(15) is None:
+            self.skipTest("Segoe MDL2 Assets is unavailable")
+        for theme in ("dark", "light"):
+            for scale in (1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3):
+                with self.subTest(theme=theme, scale=scale):
+                    boxes = []
+                    for hover in (False, True):
+                        chip = v2.soft_pill(icon="more", ghost=True, hover=hover,
+                                            palette=v2.get_palette(theme), scale=scale)
+                        # Subtract the actual hover wash, including at antialiased edges.
+                        alpha = chip.getchannel("A")
+                        wash = alpha.getpixel((1, chip.height // 2))
+                        box = alpha.point(lambda a: 255 if a > wash else 0).getbbox()
+                        self.assertIsNotNone(box)
+                        self.assertLessEqual(abs(box[1] + box[3] - chip.height), 1)
+                        boxes.append(box)
+                    self.assertEqual(boxes[0], boxes[1])
 
     def test_bake_input_field_focus_brightens(self):
         pal = self._pal()

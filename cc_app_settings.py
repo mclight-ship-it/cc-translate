@@ -88,6 +88,105 @@ def _expanded_settings_combo_width(width):
     ) // _SETTINGS_COMBO_WIDTH_SCALE_DENOMINATOR
 
 
+class _SettingsViewport:
+    """Keep the existing form at its natural size inside a bounded work area."""
+
+    def __init__(self, parent, bg):
+        area = self.area = tk.Frame(parent, bg=bg)
+        area.grid_propagate(False)
+        area.grid_rowconfigure(0, weight=1)
+        area.grid_columnconfigure(0, weight=1)
+        view = self.view = tk.Canvas(area, bg=bg, bd=0, highlightthickness=0,
+                                      width=1, height=1, takefocus=0)
+        view.grid(row=0, column=0, sticky="nsew")
+        self.vertical = ttk.Scrollbar(
+            area, orient="vertical", style="CC.Vertical.TScrollbar",
+            command=view.yview, takefocus=0)
+        self.horizontal = ttk.Scrollbar(
+            area, orient="horizontal", style="CC.Horizontal.TScrollbar",
+            command=view.xview, takefocus=0)
+        view.configure(yscrollcommand=self.vertical.set, xscrollcommand=self.horizontal.set)
+        self.body = tk.Frame(view, bg=bg)
+        self.item = view.create_window(0, 0, anchor="nw", window=self.body)
+        self._size = None
+        area.bind("<Configure>", self._layout)
+        self.body.bind("<Configure>", self._layout)
+
+    def _layout(self, _event=None):
+        width, height = self.area.winfo_width(), self.area.winfo_height()
+        form_w, form_h = self.body.winfo_reqwidth(), self.body.winfo_reqheight()
+        size = (width, height, form_w, form_h)
+        if size == self._size or min(width, height) <= 1:
+            return
+        self._size = size
+        # A scrollbar on one axis can make the other necessary too.
+        if form_w > width:
+            height -= self.horizontal.winfo_reqheight()
+        if form_h > height:
+            width -= self.vertical.winfo_reqwidth()
+            self.vertical.grid(row=0, column=1, sticky="ns")
+        else:
+            self.vertical.grid_remove()
+        if form_w > width:
+            self.horizontal.grid(row=1, column=0, sticky="ew")
+        else:
+            self.horizontal.grid_remove()
+        self.view.itemconfigure(self.item, width=max(width, form_w))
+        self.view.configure(scrollregion=(0, 0, max(width, form_w), form_h))
+
+    def _wheel(self, event):
+        horizontal = bool(self.horizontal.winfo_manager())
+        vertical = bool(self.vertical.winfo_manager())
+        if not event.delta or not (horizontal or vertical):
+            if isinstance(event.widget, (ttk.Combobox, ttk.Spinbox)) and (
+                    self.view.focus_displayof() is not event.widget):
+                return "break"
+            return
+        scroll = (self.view.xview_scroll if horizontal and (event.state & 1 or not vertical)
+                  else self.view.yview_scroll)
+        steps = max(1, abs(event.delta) // 120)
+        scroll(steps if event.delta < 0 else -steps, "units")
+        return "break"
+
+    def _show_focus(self, event):
+        widget = event.widget
+        # Tk also sends FocusIn to each ancestor. Scrolling for those frames
+        # would move the viewport again before the focused field is measured.
+        if self.view.focus_displayof() is not widget:
+            return
+        column = widget
+        while getattr(column, "master", None) is not self.body:
+            column = getattr(column, "master", None)
+            if column is None:
+                return
+        view = self.view
+        target = column if column.winfo_width() <= view.winfo_width() else widget
+        for start, extent, offset, viewport, total, move in (
+            (target.winfo_rootx() - self.body.winfo_rootx(), target.winfo_width(),
+             view.canvasx(0), view.winfo_width(), self.body.winfo_width(), view.xview_moveto),
+            (widget.winfo_rooty() - self.body.winfo_rooty(), widget.winfo_height(),
+             view.canvasy(0), view.winfo_height(), self.body.winfo_height(), view.yview_moveto),
+        ):
+            if total <= viewport:
+                continue
+            if start < offset:
+                move(max(0, start - 4) / total)
+            elif start + extent > offset + viewport:
+                move((start + extent - viewport + 4) / total)
+
+    def bind_controls(self, win):
+        win.bind("<FocusIn>", self._show_focus, add="+")
+        win.bind("<MouseWheel>", self._wheel, add="+")
+        # Run before ttk's class bindings: scrolling through the form must
+        # not quietly change a model selection or a numeric setting.
+        children = self.body.winfo_children()
+        while children:
+            child = children.pop()
+            if isinstance(child, (ttk.Combobox, ttk.Spinbox)):
+                child.bind("<MouseWheel>", self._wheel, add="+")
+            children.extend(child.winfo_children())
+
+
 class SettingsMixin:
     """Settings window + its image/form helpers (mixed into TranslatorApp)."""
 
@@ -755,7 +854,7 @@ class SettingsMixin:
                 if state["win"] is menu_win:
                     menu_win._armed = True
 
-            menu_win.after(180, arm)
+            self._window_after(menu_win, 180, arm)
             menu_win.bind("<Escape>", lambda _e: close_menu())
             menu_win.bind(
                 "<FocusOut>",
@@ -1203,9 +1302,6 @@ class SettingsMixin:
         win.focus_force()
         self.settings_win = win
 
-        # v2 skin: hand the (unchanged) form builders a palette-derived colour
-        # map and swap to the frosted rounded shell + brand header. The window is
-        # a fixed-size card, so its whole ring drags (never resizes).
         win._v2 = v2on
         win._v2_resizable = False
         win._v2_ring_draggable = False
@@ -1222,10 +1318,6 @@ class SettingsMixin:
 
         # ---- Title bar (draggable, with logo + close button) ----
         if v2on:
-            # A roomy brand header shared with the history window: app-mark tile,
-            # gradient title, ghost close. No subtitle (a settings screen needs
-            # no tagline) and no hairline divider — the generous padding does the
-            # separating.
             bar = tk.Frame(outer, bg=bg, bd=0, highlightthickness=0)
             bar.pack(fill="x", padx=44, pady=(18, 12))
             self._v2_brand_header(
@@ -1264,8 +1356,9 @@ class SettingsMixin:
 
             tk.Frame(outer, bg=border, height=1).pack(fill="x", padx=16)
 
-        body = tk.Frame(outer, bg=bg, bd=0, highlightthickness=0)
-        body.pack(fill="both", expand=True, padx=44, pady=(8, 4))
+        form = _SettingsViewport(outer, bg)
+        win._settings_viewport = form.view
+        body = form.body
 
         # Two columns side by side so the panel stays short instead of one long
         # vertical strip. Each column is an independent label|widget grid with
@@ -2070,30 +2163,36 @@ class SettingsMixin:
         self._settings_check = on_check_update_click
 
         # ---- Footer: status + action buttons ----
-        # v2 drops the hairline divider (the padding separates the row); legacy
-        # keeps its thin rule above the footer.
-        if not v2on:
-            tk.Frame(outer, bg=border, height=1).pack(fill="x", padx=16,
-                                                      pady=(4, 0))
+        rect = get_monitor_rect() or (0, 0, win.winfo_screenwidth(), win.winfo_screenheight())
+        left, top, right, bottom = rect
+        max_w, max_h = max(1, right - left - 8), max(1, bottom - top - 8)
+        pad = 44 if max_w >= 1000 else 18
         footer = tk.Frame(outer, bg=bg, bd=0, highlightthickness=0)
-        footer.pack(fill="x", padx=44, pady=(10, 14))
+        footer.pack(side="bottom", fill="x", padx=pad, pady=(10, 14))
+        actions = tk.Frame(footer, bg=bg)
+        actions.pack(side="right", anchor="e")
+        if not v2on:
+            tk.Frame(outer, bg=border, height=1).pack(
+                side="bottom", fill="x", padx=16, pady=(4, 0))
+        form.area.pack(fill="both", expand=True, padx=pad, pady=(8, 4))
 
         # Uninstall sits far left, deliberately separated from the save/close
         # actions on the right so it can't be hit by accident.
         if v2on and ccv2 is not None:
-            self._v2_soft_button(
+            uninstall = self._v2_soft_button(
                 footer, i18n.get("settings.label.uninstall"),
                 lambda: self._confirm_and_uninstall(),
                 min_w=ccv2.scaled(90, scale),
-                danger=True, ghost=True, font_size=12).pack(side="left")
+                danger=True, ghost=True, font_size=12)
         else:
-            self._pill_button(
+            uninstall = self._pill_button(
                 footer, i18n.get("settings.label.uninstall"),
                 lambda: self._confirm_and_uninstall(),
                 bg=bg, fg=hint,
                 hover_bg=t["list_bg"], hover_fg=t["status_err"],
                 active_bg=t["list_sel"], active_fg=t["status_err"],
-                font=(FONT, 9), padx=10, pady=6).pack(side="left")
+                font=(FONT, 9), padx=10, pady=6)
+        uninstall.pack(side="left")
 
         status = tk.Label(footer, text="", bg=bg, fg=t["status_ok"],
                           font=(FONT, 9))
@@ -2258,7 +2357,7 @@ class SettingsMixin:
             if v2on and ccv2 is not None:
                 return self._v2_soft_button(
                     parent, text_, cmd,
-                    min_w=ccv2.scaled(96, scale), grad=primary,
+                    min_w=ccv2.scaled(96, scale), primary=primary,
                     font_size=12)
             if primary:
                 base_bg = accent
@@ -2278,21 +2377,21 @@ class SettingsMixin:
                 font=(FONT, 10), padx=20, pady=7,
             )
 
-        save_btn = mk_btn(footer, i18n.get("ui.save"), apply_settings, primary=True)
+        save_btn = mk_btn(actions, i18n.get("ui.save"), apply_settings, primary=True)
         save_btn.pack(side="right")
-        close2 = mk_btn(footer, i18n.get("settings.label.cancel"), win.destroy)
+        close2 = mk_btn(actions, i18n.get("settings.label.cancel"), win.destroy)
         button_gap = ccv2.scaled(16, scale) if v2on and ccv2 is not None else 12
         close2.pack(side="right", padx=(0, button_gap))
         if v2on and ccv2 is not None:
             self._v2_soft_button(
-                footer, i18n.get("settings.label.restore_defaults"),
+                actions, i18n.get("settings.label.restore_defaults"),
                 restore_defaults,
                 min_w=ccv2.scaled(110, scale), ghost=True,
                 font_size=12).pack(
                     side="right", padx=(0, button_gap))
         else:
             self._pill_button(
-                footer, i18n.get("settings.label.restore_defaults"),
+                actions, i18n.get("settings.label.restore_defaults"),
                 restore_defaults,
                 bg=bg, fg=hint,
                 hover_bg=t["list_bg"], hover_fg=fg,
@@ -2302,28 +2401,28 @@ class SettingsMixin:
 
         win.bind("<Escape>", lambda e: win.destroy())
 
-        # ---- Size & center on the active monitor, then reveal ----
-        # The content lives inside a Canvas card inset by the shell's corner
-        # reveal, so measure the card and pad by that inset on every side. On the
-        # v2 shell the card sits inset by win._card_inset (smaller than the full
-        # radius); legacy falls back to the corner radius. The update row's
-        # footprint is already reserved above (col-0 min width + row min height),
-        # so the measured size stays constant whether or not an update is found.
+        form.bind_controls(win)
         win.update_idletasks()
-        min_w = max(380, SETTINGS_MIN_W)
         ci = int(getattr(win, "_card_inset", POPUP_CORNER_RADIUS))
-        w = max(outer.winfo_reqwidth() + 2 * ci, min_w)
-        h = outer.winfo_reqheight() + 2 * ci
-        rect = get_monitor_rect()
-        if rect:
-            left, top, right, bottom = rect
-            w = min(w, max(1, right - left - 8))
-            h = min(h, max(1, bottom - top - 8))
-            x = left + (right - left - w) // 2
-            y = top + (bottom - top - h) // 2
+        inset = 2 * (ci + pad)
+        preferred = form.body.winfo_reqwidth()
+        if preferred + inset + form.vertical.winfo_reqwidth() > max_w:
+            # Give up spare column padding before requiring horizontal scrolling.
+            for index in (0, 4):
+                form.body.grid_columnconfigure(index, minsize=0, uniform="")
+        status_w = min(max_w, max(SETTINGS_MIN_W, preferred + inset)) - inset
+        status_w -= uninstall.winfo_reqwidth() + 24
+        if status_w - actions.winfo_reqwidth() < round(100 * scale):
+            actions.pack_configure(side="bottom")
         else:
-            sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-            w = min(w, max(1, sw - 8))
-            h = min(h, max(1, sh - 8))
-            x, y = (sw - w) // 2, (sh - h) // 2
+            status_w -= actions.winfo_reqwidth()
+        status.configure(wraplength=max(1, status_w), justify="left")
+        form.area.configure(width=preferred, height=form.body.winfo_reqheight())
+        win.update_idletasks()
+        w = min(max_w, max(SETTINGS_MIN_W, outer.winfo_reqwidth() + 2 * ci))
+        h = min(max_h, outer.winfo_reqheight() + 2 * ci)
+        if h == max_h:
+            w = min(max_w, w + form.vertical.winfo_reqwidth())
+        x = left + (right - left - w) // 2
+        y = top + (bottom - top - h) // 2
         self._reveal_rounded_window(win, w, h, x, y)

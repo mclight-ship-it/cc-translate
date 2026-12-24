@@ -204,10 +204,15 @@ def _flush_highlighted_fence(segs, fence_lines, lang):
     possible, otherwise as literal single-colour code lines."""
     code = "\n".join(fence_lines)
     toks = highlight_code(code, lang)
-    if toks:
+    # Some lexers add a newline or strip blank lines. Colour must not change
+    # the text a user copies, including within an individually copied section.
+    if toks and "".join(s for s, _ in toks) == code + "\n":
+        last, tag = toks.pop()
+        if last[:-1]:
+            toks.append((last[:-1], tag))
+    if toks and "".join(s for s, _ in toks) == code:
         segs.extend(toks)
-        if not code.endswith("\n"):
-            segs.append(("\n", None))
+        segs.append(("\n", None))
     else:
         for ln in fence_lines:
             segs.append((ln, "rich_codeblock"))
@@ -222,7 +227,7 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 # (possibly empty) content. Kept permissive so a marker whose text the model
 # put on the FOLLOWING line still matches (content group is then empty).
 _BULLET_RE = re.compile(
-    r"^(\s*)(?:[-*+]|\d+\.|[•●◦▪▫‣·])(?:\s+(.*)|\s*)$")
+    r"^(\s*)(?:(\d+[.)])|[-*+•●◦▪▫‣·])(?:\s+(.*)|\s*)$")
 
 
 def _is_block_start(line):
@@ -254,21 +259,21 @@ def iter_rich_segments(message, highlight=False):
     while i < n:
         line = lines[i]
         stripped = line.lstrip()
-        if (stripped.startswith(SOURCE_DETAILS_PREFIX)
+        if (not in_fence and stripped.startswith(SOURCE_DETAILS_PREFIX)
                 and stripped.endswith("]]")):
             if decode_source_details(stripped):
                 segs.append((stripped, "rich_sources_button"))
                 segs.append(("\n", None))
             i += 1
             continue
-        if (stripped.startswith(MORE_SENSES_PREFIX)
+        if (not in_fence and stripped.startswith(MORE_SENSES_PREFIX)
                 and stripped.endswith("]]")):
             if decode_more_senses(stripped):
                 segs.append((stripped, "rich_more_senses"))
                 segs.append(("\n", None))
             i += 1
             continue
-        if (stripped.startswith(PRONUNCIATION_PREFIX)
+        if (not in_fence and stripped.startswith(PRONUNCIATION_PREFIX)
                 and stripped.endswith("]]")):
             pronunciation = decode_pronunciation(stripped)
             if pronunciation:
@@ -319,7 +324,16 @@ def iter_rich_segments(message, highlight=False):
             continue
         m = _BULLET_RE.match(line)
         if m:
-            indent, content = m.group(1), (m.group(2) or "")
+            indent, number, content = m.group(1), m.group(2), (m.group(3) or "")
+            if number:
+                # Preserve the source numbering, including jumps, indentation and
+                # blank items. A reference to step 7 must still mean step 7.
+                prefix = line[:-len(content)] if content else line
+                segs.append((prefix, "rich_bullet"))
+                segs.extend(_iter_inline_segments(content))
+                segs.append(("\n", None))
+                i += 1
+                continue
             if content.strip() == "":
                 # The model emitted a bare marker ("- ") and put the item's
                 # text on the FOLLOWING line(s) with no marker — sometimes even
@@ -361,3 +375,42 @@ def iter_rich_segments(message, highlight=False):
     if segs and segs[-1] == ("\n", None):
         segs.pop()
     return segs
+
+
+def source_caption(details):
+    """Human-readable attribution in both the history view and the clipboard."""
+    labels = []
+    for item in details:
+        name = " ".join(part for part in (item["label"], item["version"]) if part)
+        if item["license"]:
+            name += f' ({item["license"]})'
+        if name not in labels:
+            labels.append(name)
+    return "Sources / 来源: " + "; ".join(labels) if labels else ""
+
+
+def readable_segments(message, *, highlight=False):
+    """Present dictionary controls as text on surfaces without embedded widgets."""
+    segments = iter_rich_segments(message, highlight=highlight)
+    for index, (chunk, tag) in enumerate(segments):
+        if tag != "rich_more_senses":
+            continue
+        expanded = decode_more_senses_text(chunk)
+        if expanded:
+            full = iter_rich_segments(expanded, highlight=highlight)
+            # The expanded entry includes its own attribution. Keep anything
+            # following the collapsed entry, e.g. a separate AI explanation.
+            tail = segments[index + 1:]
+            for offset, part in enumerate(tail):
+                if part == ("\n", None):
+                    continue
+                if part[1] == "rich_sources_button" and part in full:
+                    tail = tail[offset + 1:]
+                break
+            segments = full + tail
+        break
+    for chunk, tag in segments:
+        if tag == "rich_sources_button":
+            yield source_caption(decode_source_details(chunk)), "rich_sources_label"
+        elif tag not in ("rich_instant_badge", "rich_more_senses"):
+            yield chunk, tag

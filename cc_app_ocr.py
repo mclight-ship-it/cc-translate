@@ -36,10 +36,9 @@ except Exception:
     Image = ImageEnhance = ImageTk = None
 
 
-def _region_hint_position(virtual_rect, monitor_rect):
-    """Return canvas-local top-center coordinates for the active monitor."""
+def _region_monitor_bounds(virtual_rect, monitor_rect):
     vx, vy, vw, vh = virtual_rect
-    fallback = (vw // 2, 30)
+    fallback = (0, 0, vw, vh)
     if not monitor_rect:
         return fallback
     left, top, right, bottom = monitor_rect
@@ -49,7 +48,28 @@ def _region_hint_position(virtual_rect, monitor_rect):
     bottom = min(vy + vh, bottom)
     if right <= left or bottom <= top:
         return fallback
-    return ((left + right) // 2 - vx, top - vy + 30)
+    return left - vx, top - vy, right - vx, bottom - vy
+
+
+def _region_hint_position(virtual_rect, monitor_rect, *, size=(0, 0),
+                          selection=None, margin=0):
+    """Prefer the active monitor's top, then bottom, then hide the hint."""
+    left, top, right, bottom = _region_monitor_bounds(virtual_rect, monitor_rect)
+    cx = (left + right) // 2
+    w, h = size
+    inset = max(30, (h + 1) // 2 + 2)
+    if w > right - left or h > bottom - top:
+        return None
+    for cy in (top + inset, bottom - inset):
+        if cy - h // 2 < top or cy + (h + 1) // 2 > bottom:
+            continue
+        if selection is not None:
+            x0, y0, x1, y1 = selection
+            if (x0 < cx + w / 2 + margin and x1 > cx - w / 2 - margin
+                    and y0 < cy + h / 2 + margin and y1 > cy - h / 2 - margin):
+                continue
+        return cx, cy
+    return None
 
 
 class OcrMixin:
@@ -176,20 +196,45 @@ class OcrMixin:
                     0, 0, 0, 0, **shade_kwargs),    # bottom
             ]
 
-        hint_text = i18n.get("ocr.drag_select_hint")
-        hint_position = _region_hint_position(
-            (vx, vy, vw, vh), win32util.get_monitor_rect())
+        scale = max(1.0, min(2.5, self._ui_scale()))
+        virtual = (vx, vy, vw, vh)
+        monitor = win32util.get_monitor_rect()
+        left, _, right, _ = _region_monitor_bounds(virtual, monitor)
+        hint_text = i18n.get("ocr.drag_select_hint" if source_image is not None
+                             else "ocr.drag_only_hint")
         hint = canvas.create_text(
-            *hint_position, fill="#e6e9f0",
-            font=("Microsoft YaHei UI", 13),
-            text=hint_text)
-        overlay._ocr_hint_position = hint_position
+            0, 0, fill="#e6e9f0", tags="hint", justify="center",
+            font=("Microsoft YaHei UI", -round(14 * scale)),
+            width=max(1, right - left - round(36 * scale)), text=hint_text)
+        x0, y0, x1, y1 = canvas.bbox(hint)
+        px, py = round(10 * scale), round(4 * scale)
+        hint_size = (x1 - x0 + 2 * px, y1 - y0 + 2 * py)
+        shade = canvas.create_rectangle(
+            x0 - px, y0 - py, x1 + px, y1 + py, fill="#16171f",
+            outline="#9682ff", tags="hint")
+        canvas.tag_lower(shade, hint)
+        overlay._ocr_hint_position = (0, 0)
+
+        def move_hint(selection=None):
+            position = _region_hint_position(
+                virtual, monitor, size=hint_size, selection=selection,
+                margin=round(8 * scale))
+            if position == overlay._ocr_hint_position:
+                return
+            overlay._ocr_hint_position = position
+            if position is None:
+                canvas.itemconfigure("hint", state="hidden")
+                return
+            x, y = canvas.coords(hint)
+            canvas.move("hint", position[0] - x, position[1] - y)
+            canvas.itemconfigure("hint", state="normal")
+
+        move_hint()
         accessible_hint = tk.Label(
             overlay, text=hint_text, takefocus=0)
         accessible_hint.place(x=-10000, y=-10000)
         overlay._ocr_accessible_hint = accessible_hint
 
-        scale = max(1.0, min(2.5, self._ui_scale()))
         state = {
             "sx": 0, "sy": 0, "rect": None,
             "selection_photo": None, "selection_image": None,
@@ -255,6 +300,7 @@ class OcrMixin:
 
         def set_selection(x0, y0, x1, y1):
             x0, y0, x1, y1 = normalized_box(x0, y0, x1, y1)
+            move_hint((x0, y0, x1, y1))
             set_dim_hole(x0, y0, x1, y1)
             if source_image is None:
                 if state["rect"] is not None:
@@ -336,6 +382,7 @@ class OcrMixin:
             x, y, _, _ = normalized_box(x, y, x, y)
             if state["click_anchor"] is None:
                 state["click_anchor"] = (x, y)
+                move_hint((x, y, x, y))
                 set_anchor_marker(state["click_anchor"])
                 return False
             x0, y0 = state["click_anchor"]
@@ -362,7 +409,6 @@ class OcrMixin:
                 set_selection(e.x, e.y, e.x, e.y)
             elif state["click_anchor"] is None:
                 set_selection(e.x, e.y, e.x, e.y)
-            canvas.delete(hint)
 
         def on_drag(e):
             if state["rect"] is not None or source_image is not None:
@@ -418,6 +464,8 @@ class OcrMixin:
 
     def _reset_ocr_source(self):
         self._last_input = None
+        self._result_summarized = False
+        self._result_direction = "auto"
         self._last_origin = "ocr"
         self._last_class = "ocr"
         self._last_dictionary_local = False

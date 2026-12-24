@@ -41,6 +41,18 @@ python -c "import cc_update,subprocess; subprocess.Popen([cc_update.ensure_brand
 首次启动会创建轻量品牌启动器和开始菜单快捷方式。应用仍直接运行 Git checkout，
 因此也能安全自更新。
 
+### 保留 Windows 右下角的托盘图标位置
+
+请从开始菜单启动 CC Translate。开始菜单、开机自启和正常升级重启都使用
+`%APPDATA%\CC Translate\CCTranslate.exe`。Windows 会记住这个路径对应的
+显示或隐藏选择。直接用 Python 启动脚本或移动启动器，可能会被识别为另一个图标。
+
+本机试用时，先退出正在运行的应用，在源码目录用安装时的 Python 环境执行
+`python -m tools.preview_windows`，**不要事先改 `APPDATA`**。试用版只校验并
+复用已安装的启动器，不改写它，不自动维护快捷方式，也不自更新。默认退出后清理
+独立的设置和历史；若要保留，给 `--profile-root` 指定一个已有的独立目录。
+隔离范围是应用数据，不包括 CLI 登录状态。
+
 ## Provider 认证
 
 ### 通过 Codex 使用 OpenAI GPT
