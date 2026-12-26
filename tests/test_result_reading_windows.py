@@ -184,19 +184,42 @@ class ReadingTests(unittest.TestCase):
         text.mark_set("insert", "4.0")
         text.tag_add("sel", "1.0", "1.5")
         self.root.update()
-        clicked = []
-
-        def invoke(menu, *_args):
-            clicked.append(menu.entrycget(0, "label"))
-            menu.invoke(0)
-            menu.invoke(1)
-
-        with mock.patch.object(tk.Menu, "tk_popup", invoke):
+        for key in ("<Home>", "<End>"):
             text.event_generate("<Shift-F10>")
             self.root.update()
-        self.assertEqual(clicked, [tr.i18n.get("result.copy_selection")])
+            menu = app._v2_actions_menu_win
+            self.assertTrue(menu.winfo_ismapped())
+            menu.event_generate(key)
+            menu.event_generate("<Return>")
+            self.root.update()
+            self.assertIsNone(app._v2_actions_menu_win)
+            self.assertIs(text.focus_get(), text)
         self.assertEqual([call.args[0] for call in app._copy_text_content.call_args_list],
                          ["First", raw.split("\n\n")[1]])
+
+    def test_history_text_uses_the_same_context_menu_without_a_result_popup(self):
+        import translator
+        with mock.patch.object(translator, "load_history", return_value=[
+                {"input": "Example", "output": "A short sentence.", "kind": "text"}]):
+            self.app._open_history()
+        self.root.update()
+        detail = self.app.history_win._history_detail
+        start = detail.search("short", "1.0", "end")
+        detail.tag_add("sel", start, f"{start}+5c")
+        detail.focus_force()
+        self.root.update()
+        detail.event_generate("<Button-3>", x=12, y=6)
+        self.root.update()
+        menu = self.app._v2_actions_menu_win
+        self.assertTrue(menu.winfo_ismapped())
+        rows = {child.cget("text"): child for child in tf.TestUiSmoke._walk_widgets(menu)
+                if isinstance(child, tk.Label)}
+        self.assertNotIn(tr.i18n.get("terms.add"), rows)
+        rows[tr.i18n.get("result.copy_selection")].event_generate("<Button-1>", x=7, y=7)
+        self.root.update()
+        self.app._copy_text_content.assert_called_once_with("short")
+        self.assertIsNone(self.app._v2_actions_menu_win)
+        self.assertIs(detail.focus_get(), detail)
 
     def test_stream_final_only_and_copy_failure_is_local_to_the_clicked_control(self):
         app = self.app

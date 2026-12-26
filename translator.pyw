@@ -73,6 +73,8 @@ from cc_summary import (
 from cc_request import RequestSnapshot
 from cc_prompts import with_ocr_structure_hint
 from cc_storage import atomic_write_json as _atomic_write_json
+from cc_glossary import GlossaryStore
+from cc_text_options import PROOFREAD_SUFFIX, TextOptions, claude_text_parts, text_options
 from cc_history import HistoryRepository, read_history as _read_history, filter_history_entries, history_entry_kind
 from cc_config import Config, plan_config_migration
 from cc_plain_paste import (
@@ -180,6 +182,8 @@ class ResultContext:
     direction: str
     summarized: bool
     document: Optional[ResultDocument] = None
+    options: Optional[TextOptions] = None
+    proofread: bool = False
 
 
 @dataclass(frozen=True)
@@ -510,6 +514,10 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         # re-enabling it for existing users who deliberately turned it off.
         self._fresh_install = not os.path.exists(CONFIG_PATH)
         self.cfg = load_config()
+        self._glossary = GlossaryStore(os.path.join(DATA_DIR, "glossary.json"))
+        self._translation_options = None
+        self._last_proofread = False
+        self.glossary_win = self._term_editor = self._ocr_review_win = None
         self._dictionary_artifact = DictionaryArtifactManager()
         self._local_dictionary = LocalDictionary(self._dictionary_artifact.path)
         self._dictionary_ai_cache = DictionaryAiCache(
@@ -766,7 +774,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         selection = selection or self._provider_selection()
         if selection.provider_id == CLAUDE_PROVIDER:
             if snapshot is not None:
-                if snapshot.action == "context_lookup" and cancel_event is not None:
+                if snapshot.action in ("context_lookup", "retranslate") and cancel_event is not None:
                     return self._call_claude(
                         text, system_prompt, request=snapshot.request, cancel_event=cancel_event)
                 return self._call_claude(
@@ -863,6 +871,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             return True
         for w in (getattr(self, "settings_win", None),
                   getattr(self, "history_win", None),
+                  getattr(self, "glossary_win", None),
+                  getattr(self, "_term_editor", None),
+                  getattr(self, "_ocr_review_win", None),
                   getattr(self, "diagnostics_win", None),
                   getattr(self, "_length_review_win", None),
                   getattr(self, "quick_input_win", None)):
@@ -1306,14 +1317,14 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._ss.flush_job = None
 
     def _show_loading(self, text, origin="text", force_class=None, use_cache=True,
-                      force_ai=False, original_length=None):
+                      force_ai=False, original_length=None, *, proofread=False):
         if len(text) > self._text_limit():
             if origin == "ocr":
                 self._destroy_popup()
             self._review_long_text(
                 text, lambda accepted, total: self._show_loading(
                     accepted, origin=origin, force_class=force_class, use_cache=False,
-                    force_ai=force_ai, original_length=total))
+                    force_ai=force_ai, original_length=total, proofread=proofread))
             return
         self._destroy_popup()
         # Capture the cursor ONCE, at the moment translation is triggered, so the
@@ -1331,6 +1342,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._cycle_anchor = None
         self._last_input = text
         self._last_origin = origin
+        self._last_proofread = proofread and origin == "ocr"
+        self._translation_options = None
         self._original_length = original_length
         self._result_direction = self.cfg.get(CFG.DIRECTION, "auto")
         # force_class lets a user override the heuristic — e.g. the code-explain
@@ -1413,6 +1426,14 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._start_ai_dictionary_supplement(
                 text, job_id, ai_cached, rendered)
             return
+        # Use exactly the same preferences for the cache key, provider and card.
+        self._translation_options = text_options(
+            getattr(self, "_glossary", None), text,
+            provider_id=self.cfg.get(CFG.MODEL_PROVIDER, DEFAULT_CONFIG[CFG.MODEL_PROVIDER]),
+            direction=self._result_direction,
+            language=self.cfg.get(CFG.LANGUAGE) or i18n.get_language(),
+            content_class=self._last_class if not force_class else classify_selection(text),
+            origin=origin, summarized=self._result_summarized, proofread=self._last_proofread)
         # Instant path: if an identical earlier selection (same text, kind and
         # settings) is already in history, show that stored result immediately
         # instead of paying for another translation. Skipped for explicit
@@ -1503,6 +1524,9 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         text = self._last_input or ""
         summarize = self._should_summarize(text)
         system_prompt = self._system_prompt_for(text)
+        options = getattr(self, "_translation_options", None)
+        if options is not None:
+            system_prompt += options.instructions
         task = "translation_summary" if summarize else "text"
         if selection.provider_id == CODEX_PROVIDER and summarize:
             mode = self.cfg.get(CFG.DIRECTION, "auto")
@@ -1524,6 +1548,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             "summarize": summarize,
             "task": task,
             "system_prompt": system_prompt,
+            **({"has_terminology": True} if options and options.terms else {}),
             "cancel_event": getattr(self, "_provider_cancel_event", None),
             "stream_session": getattr(self, "_ss", None),
             "snapshot": snapshot,
@@ -1553,8 +1578,11 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
 
     def _retry(self):
         if self._last_input:
+            kwargs = self._partial_metadata()
+            if getattr(self, "_last_proofread", False):
+                kwargs["proofread"] = True
             self._show_loading(self._last_input, origin=self._last_origin,
-                               use_cache=False, **self._partial_metadata())
+                               use_cache=False, **kwargs)
         elif self._last_origin == "ocr":
             self._destroy_popup()
             self._ocr_from_menu()
@@ -1660,8 +1688,15 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         language = str(self.cfg.get(CFG.LANGUAGE) or i18n.get_language())
         prompt_revision = PROVIDER_PROMPT_REVISIONS.get(
             selection.provider_id, "")
-        return provider_cache_signature(
+        sig = provider_cache_signature(
             provider_id, model, direction, summary_enabled, language, prompt_revision)
+        options = getattr(self, "_translation_options", None)
+        if route is None:
+            if options:
+                sig += options.cache_suffix
+            if getattr(self, "_last_proofread", False):
+                sig += PROOFREAD_SUFFIX
+        return sig
 
     def _remember_result(self, ok, title, text):
         document = getattr(getattr(self, "popup", None), "_document", None)
@@ -1674,6 +1709,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             original_length=getattr(self, "_original_length", None),
             direction=getattr(self, "_result_direction", "auto"),
             summarized=getattr(self, "_result_summarized", False),
+            options=getattr(self, "_translation_options", None),
+            proofread=getattr(self, "_last_proofread", False),
             document=document if isinstance(document, ResultDocument) else None)
         self._last_result_ok = bool(ok)
         self._last_result_title = title or ""
@@ -1710,7 +1747,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
         # different prompt). Any failure falls through to the cold path below,
         # so this is always safe.
         warm_profile = None
-        if summarize or is_code:
+        if summarize or is_code or meta.get("has_terminology"):
             warm_profile = None
         elif dictionary:
             warm_profile = "dictionary"
@@ -1740,7 +1777,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
                     return   # streaming handled display + history
             if snapshot is not None:
                 ok, result = self._call_claude(
-                    text, snapshot.request.system_prompt, request=snapshot.request)
+                    text, snapshot.request.system_prompt, request=snapshot.request,
+                    **({"cancel_event": meta["cancel_event"]} if meta.get("has_terminology") else {}))
             else:
                 ok, result = self._call_claude(
                     text, meta.get("system_prompt"), model=meta.get("model"))
@@ -2184,15 +2222,17 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             system_prompt = (
                 meta.get("system_prompt") or self._system_prompt_for(text))
             model = meta.get("model") or self.cfg[CFG.MODEL]
-        payload = f"<text>\n{text}\n</text>"
+        system_prompt, payload = claude_text_parts(system_prompt, text)
         ss.popup_ready = False
         t0 = time.perf_counter()
         proc = None
         killed = {"v": False}
         timer = None
         try:
+            command = (_cc_warm.claude_print_executable(CLAUDE_CMD)
+                       if meta.get("has_terminology") else CLAUDE_CMD)
             proc = subprocess.Popen(
-                [CLAUDE_CMD, "-p", "--safe-mode", "--model", model,
+                [command, "-p", "--safe-mode", "--model", model,
                  "--system-prompt", system_prompt,
                  "--output-format", "stream-json",
                  "--include-partial-messages", "--verbose",
@@ -2400,7 +2440,7 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             model = model or self.cfg[CFG.MODEL]
         # Wrap the selection in tags so a bare word isn't mistaken for an
         # instruction (fixes short inputs returning "请提供要翻译的文本").
-        payload = f"<text>\n{text}\n</text>"
+        system_prompt, payload = claude_text_parts(system_prompt, text)
         t0 = time.perf_counter()
 
         try:
@@ -2545,6 +2585,8 @@ class TranslatorApp(WarmMixin, UpdateMixin, TrayMixin, AboutMixin,
             self._original_length = context.original_length
             self._result_direction = context.direction
             self._result_summarized = context.summarized
+            self._translation_options = context.options
+            self._last_proofread = context.proofread
         ok = self._last_result_ok
         document = context.document if context is not None else None
         self.popup = self._make_popup(document.raw if document else self._last_result_text,

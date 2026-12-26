@@ -28,9 +28,11 @@ Public API used by translator.pyw:
     local_ocr_available() -> bool
     available_ocr_languages() -> list[str]
     ocr_local(image_path, extra_langs=None) -> str
+    extract_text(image) -> str
 """
 
 import asyncio
+import unicodedata
 
 
 # Wired to translator.log_error after DATA_DIR resolves; a no-op until then so
@@ -230,8 +232,18 @@ async def _recognize_all(sdk, image_path, tags):
     stream = await file.open_async(sdk["FileAccessMode"].READ)
     decoder = await sdk["BitmapDecoder"].create_async(stream)
     bitmap = await decoder.get_software_bitmap_async()
+    return await _recognize_bitmap(sdk, bitmap, tags)
 
+
+def _line_text(result):
+    lines = getattr(result, "lines", None) or ()
+    text = "\n".join(line.text or "" for line in lines)
+    return text if text.strip() else result.text or ""
+
+
+async def _recognize_bitmap(sdk, bitmap, tags, *, preserve_lines=False):
     results = []
+    failed = False
     for tag in tags:
         try:
             engine = sdk["OcrEngine"].try_create_from_language(
@@ -239,9 +251,15 @@ async def _recognize_all(sdk, image_path, tags):
             if engine is None:
                 continue
             recognized = await engine.recognize_async(bitmap)
-            results.append((tag, recognized.text or ""))
+            text = _line_text(recognized) if preserve_lines else recognized.text
+            results.append((tag, text or ""))
         except Exception as e:
+            failed = True
             _log_error("ocr_recognize_engine", e)
+    if preserve_lines and not results:
+        if failed:
+            raise RuntimeError("Windows OCR recognition failed")
+        raise OcrLanguageMissing
     return results
 
 
@@ -264,3 +282,64 @@ def ocr_local(image_path, extra_langs=None):
     except Exception as e:
         _log_error("ocr_local", e)
         return ""
+
+
+class OcrUnavailable(RuntimeError):
+    """The Windows OCR component couldn't be loaded."""
+
+
+class OcrLanguageMissing(OcrUnavailable):
+    """Windows has no usable recognizer language."""
+
+
+def _software_bitmap(image):
+    # Extraction never needs to persist the screenshot, even during OCR.
+    try:
+        from winsdk.windows.graphics.imaging import (
+            BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap,
+        )
+        from winsdk.windows.storage.streams import Buffer
+    except ImportError as exc:
+        raise OcrUnavailable from exc
+    data = image.convert("RGBA").tobytes("raw", "BGRA")
+    buffer = Buffer(len(data))
+    buffer.length = len(data)
+    memoryview(buffer)[:] = data
+    return SoftwareBitmap.create_copy_from_buffer(
+        buffer, BitmapPixelFormat.BGRA8, *image.size, BitmapAlphaMode.IGNORE)
+
+
+def _pick_extract_result(results):
+    # A fullwidth colon in a time isn't evidence of Chinese text. Within
+    # these blocks, Lo covers ideographs, kana and Hangul, not fullwidth Latin.
+    cjk = [(tag, text) for tag, text in results
+           if any(_is_cjk(ch) and unicodedata.category(ch) == "Lo" for ch in text)]
+    if cjk:
+        return pick_ocr_result(cjk)
+    english = [(tag, text) for tag, text in results
+               if tag.lower().startswith("en") and text.strip()]
+    return pick_ocr_result(english or results)
+
+
+def extract_text(image):
+    """Recognize a PIL crop locally, preserving Windows' line order for editing.
+
+    Empty text means a recognizer actually ran. Missing components/languages
+    and recognition errors are actionable failures, not a blank result.
+    """
+    sdk = _import_winsdk()
+    if not sdk:
+        raise OcrUnavailable
+    available = available_ocr_languages()
+    if not available:
+        raise OcrLanguageMissing
+    limit = getattr(sdk["OcrEngine"], "max_image_dimension", None)
+    if limit and max(image.size) > limit:
+        raise ValueError("Image exceeds the Windows OCR size limit")
+    bitmap = _software_bitmap(image)
+    try:
+        results = asyncio.run(_recognize_bitmap(
+            sdk, bitmap, _target_language_tags(available), preserve_lines=True))
+        return _pick_extract_result(results)
+    finally:
+        bitmap.close()

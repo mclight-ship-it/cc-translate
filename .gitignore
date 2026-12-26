@@ -1,6 +1,7 @@
 # Runtime / user data — never commit
 config.json
 history.json
+glossary.json
 perf.log
 error.log
 update_notice.txt

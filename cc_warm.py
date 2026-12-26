@@ -74,20 +74,25 @@ def find_claude_cmd():
 CLAUDE_CMD = find_claude_cmd()
 
 
+def claude_print_executable(command):
+    # Killing the npm .cmd wrapper can leave Claude holding the output pipes.
+    # Use the same executable only when the installed shim actually points to it.
+    if os.path.basename(command).lower() == "claude.cmd":
+        entry = os.path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+        native = os.path.join(os.path.dirname(command), entry)
+        if os.path.isfile(native):
+            with open(command, "rb") as shim:
+                if entry.encode("ascii") in shim.read(8192).replace(b"/", os.sep.encode()):
+                    return native
+    return command
+
+
 def run_cancellable_claude(command, payload, timeout, cancel_event):
     """One-shot print request owned by a transient reader, not the warm pool."""
     if cancel_event.is_set():
         return None
     argv = list(command)
-    # Killing the npm .cmd wrapper can leave Claude holding the output pipes.
-    # Use the same executable only when the installed shim actually points to it.
-    if os.path.basename(argv[0]).lower() == "claude.cmd":
-        entry = os.path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
-        native = os.path.join(os.path.dirname(argv[0]), entry)
-        if os.path.isfile(native):
-            with open(argv[0], "rb") as shim:
-                if entry.encode("ascii") in shim.read(8192).replace(b"/", os.sep.encode()):
-                    argv[0] = native
+    argv[0] = claude_print_executable(argv[0])
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
         argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -126,35 +126,49 @@ def paragraph_at(text, index):
     return ""
 
 
-def bind_copy_menu(text, copy, *, lookup=None):
-    """Native selection copying takes priority. Shift+F10 uses the caret's logical line."""
+def bind_copy_menu(app, text, copy, *, lookup=None, add_term=None):
+    """Snapshot the selection and logical paragraph before moving focus to the menu."""
+    # Keep the chosen phrase visible while the menu or term editor has focus.
+    text.configure(inactiveselectbackground=text.cget("selectbackground"))
+
     def show(event, keyboard=False):
         index = text.index("insert" if keyboard else f"@{event.x},{event.y}")
+        box = text.bbox(index)
         x, y = event.x_root, event.y_root
         if keyboard:
-            box = text.bbox(index)
             x = text.winfo_rootx() + (box[0] if box else 8)
-            y = text.winfo_rooty() + (box[1] + box[3] if box else 8)
+            y = text.winfo_rooty() + (box[1] if box else 8)
+        top = bottom = y
+        if box:
+            line_y = text.winfo_rooty() + box[1]
+            if line_y <= y <= line_y + box[3]:
+                top, bottom = line_y, line_y + box[3]
         selection = text.tag_ranges("sel")
         selected = text.get(*selection) if selection else ""
         paragraph = paragraph_at(text, index)
         if not selected and not paragraph:
             return "break"
-        menu = tk.Menu(text, tearoff=False)
+        items = []
         if selected:
-            menu.add_command(label=i18n.get("result.copy_selection"),
-                             command=lambda: copy(selected))
-            if lookup is not None and str(lookup.cget("state")) == "normal":
-                menu.add_command(label=lookup.cget("text"), command=lookup.invoke)
+            items.append(("cmd", i18n.get("result.copy_selection"), lambda: copy(selected)))
         if paragraph:
-            menu.add_command(label=i18n.get("result.copy_paragraph"),
-                             command=lambda: copy(paragraph))
-        try:
-            menu.tk_popup(x, y, 0 if keyboard else "")
-        finally:
-            if menu.winfo_exists():
-                menu.grab_release()
-                menu.destroy()
+            items.append(("cmd", i18n.get("result.copy_paragraph"), lambda: copy(paragraph)))
+        actions = []
+        if selected:
+            if lookup is not None and str(lookup.cget("state")) == "normal":
+                actions.append(("cmd", lookup.cget("text"), lookup.invoke))
+            if add_term and selected.strip() and len(selected.strip().splitlines()) == 1:
+                # Only the primary translation has the direction of this card.
+                line = int(text.index(selection[0]).split(".")[0])
+                block = next((b for n, b in reversed(text._paragraphs) if n <= line), None)
+                if block and block.role in ("translation", "plain"):
+                    actions.append(("cmd", i18n.get("terms.add"),
+                                    lambda: add_term(selected.strip())))
+        if actions:
+            items.extend([("sep", None, None), *actions])
+        # Win32 may dispatch a native menu command *after* tk_popup returns.
+        # The shared dropdown owns the action until the user picks or dismisses it.
+        app._show_v2_menu(text, items, line_anchor=(x, top, bottom))
         return "break"
 
     text.bind("<Button-3>", show)

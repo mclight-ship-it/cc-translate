@@ -36,6 +36,8 @@ from cc_result_content import ResultBlock, ResultDocument
 from cc_app_sections import bind_copy_menu
 from cc_app_lookup import WordLookup
 from cc_app_review import prepare_review, ReviewPanel
+from cc_app_terms import prepare_terms, term_action
+from cc_text_options import text_options
 
 
 def _dictionary_supplement_payload(src, base):
@@ -61,10 +63,12 @@ class ResultActionsMixin:
         if document is None:
             document = ResultDocument.from_response(message, summarized=win._summarized)
         if not getattr(win, "_document", None):
-            bind_copy_menu(win._text, lambda content: self._copy_card_text(win, content))
+            bind_copy_menu(self, win._text, lambda content: self._copy_card_text(win, content),
+                           add_term=term_action(self, win, source=False))
             win._text.configure(takefocus=1)
             prepare_review(self, win, document)
         win._document = win._text._document = document
+        prepare_terms(self, win, document)
         win._primary_result = document.primary.text
         label = i18n.get("result.copy_all" if document.multiple else "result.copy")
         win._copy_label = label
@@ -97,6 +101,10 @@ class ResultActionsMixin:
 
     def _set_result_actions_busy(self, win, busy):
         """Update both legacy text buttons and v2 image-backed action chips."""
+        if win:
+            win._action_busy = busy
+            if getattr(win, "_term_badge", None):
+                win._term_badge.configure(state="disabled" if busy else "normal")
         btn = getattr(win, "_actions_btn", None) if win else None
         if btn is None:
             return
@@ -576,8 +584,9 @@ class ResultActionsMixin:
             block = (document.primary if index and document else
                      ResultBlock("plain", "", ((value, None),)))
             reader._paragraphs = [(1, block)]
-            bind_copy_menu(reader, lambda value: copy(panel._translation, value),
-                           lookup=None if index else lookup.button)
+            bind_copy_menu(self, reader, lambda value: copy(panel._translation, value),
+                           lookup=None if index else lookup.button,
+                           add_term=term_action(self, win, source=not index))
 
         # The original toolbar stays mapped under the comparison. Do not let
         # Tab activate an invisible button behind the reader.
@@ -657,26 +666,21 @@ class ResultActionsMixin:
                 pass
 
     def _show_v2_actions_menu(self, win):
-        """A modern rounded dropdown for the v2 result popup: a deep-navy card
-        with a thin brand hairline, soft item hover, and drawn separators — the
-        native tk.Menu looked dated (system-grey, hard border) against the v2
-        skin. Toggles closed if already open; dismisses on Escape / focus-out /
-        item click."""
         btn = getattr(win, "_actions_btn", None)
-        if btn is None:
-            return
+        if btn is not None and win is self.popup:
+            self._show_v2_menu(btn, self._build_result_action_items(win))
+
+    def _show_v2_menu(self, anchor, items, *, line_anchor=None):
+        """Shared toolbar and context menu. Keep the clicked text line unobscured."""
         existing = getattr(self, "_v2_actions_menu_win", None)
-        if existing is not None:
-            try:
-                if tk.Toplevel.winfo_exists(existing):
-                    existing.destroy()
-            except Exception:
-                pass
-            self._v2_actions_menu_win = None
+        if existing is not None and existing.winfo_exists():
+            toggle = line_anchor is None and existing.master is anchor
+            existing.destroy()
+            if toggle:
+                return
+        if not items or not anchor.winfo_exists():
             return
-        items = self._build_result_action_items(win)
-        if not items:
-            return
+        win = anchor.winfo_toplevel()
 
         pal = self._v2_palette()
         scale = self._ui_scale()
@@ -686,17 +690,25 @@ class ResultActionsMixin:
         fg = ccv2.rgb_to_hex(pal["fg"])
         hover_bg = ccv2.rgb_to_hex(pal["menu_hover"])
 
-        menu = tk.Toplevel(win)
+        # Parenting to the invoking widget also retires the menu when a
+        # comparison pane is collapsed without destroying the outer popup.
+        menu = tk.Toplevel(anchor)
         menu.withdraw()
         menu.overrideredirect(True)
+        menu.transient(win)
         menu._v2 = True
         menu._v2_resizable = False
+        menu._v2_ring_draggable = False
         self._v2_actions_menu_win = menu
 
         def _close(restore=True):
+            if self._v2_actions_menu_win is not menu:
+                return "break"
+            self._v2_actions_menu_win = None
             menu.destroy()
-            if restore and self.popup is win and btn.winfo_exists():
-                btn.focus_force()
+            if restore and anchor.winfo_exists() and anchor.winfo_ismapped():
+                anchor.focus_force()
+            return "break"
 
         def _on_destroy(_e=None):
             if _e.widget is menu and getattr(self, "_v2_actions_menu_win", None) is menu:
@@ -724,12 +736,14 @@ class ResultActionsMixin:
             return "break"
 
         def invoke(index):
+            if self._v2_actions_menu_win is not menu:
+                return "break"
             _, kind, cmd = rows[index]
             if kind in ("languages", "back"):
                 render(kind == "languages")
             else:
                 _close()
-                if self.popup is win:
+                if anchor.winfo_exists() and (line_anchor is not None or self.popup is win):
                     cmd()
             return "break"
 
@@ -755,6 +769,7 @@ class ResultActionsMixin:
                 index = len(rows)
                 rows.append((row, kind, cmd))
                 row.pack(fill="x")
+                row.bind("<Enter>", lambda e, i=index: select(i))
                 row.bind("<Motion>", lambda e, i=index: select(i))
                 row.bind("<Button-1>", lambda e, i=index: invoke(i))
             select(1 if languages else 0)
@@ -762,9 +777,21 @@ class ResultActionsMixin:
             ci = int(getattr(menu, "_card_inset", radius))
             w = max(card.winfo_reqwidth() + 2 * ci, round(188 * scale))
             h = card.winfo_reqheight() + 2 * ci
-            x = btn.winfo_rootx() + btn.winfo_width() - w
-            y = btn.winfo_rooty() + btn.winfo_height() + round(6 * scale)
-            x, y = self._clamp_to_monitor(x, y, w, h, ref=(btn.winfo_rootx(), btn.winfo_rooty()))
+            if line_anchor is None:
+                ref = anchor.winfo_rootx(), anchor.winfo_rooty()
+                x = ref[0] + anchor.winfo_width() - w
+                y = ref[1] + anchor.winfo_height() + round(6 * scale)
+            else:
+                left, top, bottom = line_anchor
+                ref = (left, top)
+                gap = round(4 * scale)
+                bounds = get_monitor_rect(ref)
+                x, y = left + gap, bottom + gap
+                if bounds and x + w > bounds[2]:
+                    x = left - gap - w
+                if bounds and y + h > bounds[3]:
+                    y = top - gap - h
+            x, y = self._clamp_to_monitor(x, y, w, h, ref=ref)
             self._record_v2_size(menu, w, h)
             menu.geometry(f"{w}x{h}+{x}+{y}")
             menu.update_idletasks()
@@ -785,38 +812,52 @@ class ResultActionsMixin:
         menu.bind("<Right>", lambda e: render(True) if rows[active][1] == "languages" else "break")
         menu.bind("<Left>", lambda e: render(False) if languages else "break")
         menu.bind("<Return>", lambda e: invoke(active))
+        menu.bind("<KP_Enter>", lambda e: invoke(active))
         menu.bind("<space>", lambda e: invoke(active))
+        menu.bind("<Tab>", lambda e: _close())
         menu.bind("<Escape>", lambda e: render(False) if languages else _close())
         menu.bind("<FocusOut>", lambda e: _close(False) if e.widget is menu else None)
 
-    def _retranslate_to(self, code):
-        src = self._last_input
-        prompt = DIRECTION_MODES.get(f"to_{code}")
-        if not src or not prompt:
-            return
-        self._recent_retranslation = code
-        names = LANGUAGES.get(code, (code, code))
-        label = i18n.get("result.retranslate_to").format(
-            language=self._language_display_name(code, names[0], names[1]))
+    def _retranslate_to(self, code, *, label=None, ignore_terms=False):
         win = self.popup
+        src = getattr(win, "_source_text", self._last_input)
+        prompt = DIRECTION_MODES.get(f"to_{code}")
+        if not win or not src or not prompt or getattr(win, "_action_busy", False) is True:
+            return
+        if label is None:
+            self._recent_retranslation = code
+            names = LANGUAGES.get(code, (code, code))
+            label = i18n.get("result.retranslate_to").format(
+                language=self._language_display_name(code, *names))
+        options = text_options(
+            getattr(self, "_glossary", None), src, direction=f"to_{code}",
+            language=i18n.get_language(), content_class=self._last_class,
+            origin=self._last_origin, proofread=getattr(self, "_last_proofread", False),
+            action="retranslate", ignore_terms=ignore_terms)
+        win._pending_terms = options
+        prompt += SYSTEM_SUFFIX + options.instructions
         self._set_result_actions_busy(win, True)
         selection = self._provider_selection()
         snapshot = self._request_snapshot(
-            src, prompt + SYSTEM_SUFFIX, selection, source_text=src, action="retranslate",
+            src, prompt, selection, source_text=src, action="retranslate",
             direction=f"to_{code}")
         threading.Thread(
             target=self._do_retranslate,
-            args=(src, prompt + SYSTEM_SUFFIX, label,
-                  selection, win, snapshot), daemon=True).start()
+            args=(src, prompt, label, selection, win, snapshot),
+            kwargs={"cancel_event": getattr(self, "_provider_cancel_event", None)},
+            daemon=True).start()
 
     def _do_retranslate(self, src, prompt, label, selection=None,
-                        expected_win=None, snapshot=None):
+                        expected_win=None, snapshot=None, *, cancel_event=None):
         try:
             ok, result = self._call_model(
                 src, prompt, selection,
+                cancel_event=cancel_event,
                 **({"snapshot": snapshot} if snapshot is not None else {}))
         except Exception as e:
             ok, result = False, i18n.get("error.unexpected").format(error=e)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         self.root.after(
             0, lambda: self._apply_retranslation(
                 ok, result, label, expected_win))
@@ -827,13 +868,15 @@ class ResultActionsMixin:
         win = expected_win or self.popup
         if not win or not getattr(win, "_text", None):
             return
+        options = getattr(win, "_pending_terms", None)
+        win._pending_terms = None
         if ok:
             # Append below the existing translation with a labelled divider,
             # preserving the original result (like the code-explanation flow).
             if expected_win is None:
                 self._append_result_section(label, result)
             else:
-                self._append_result_section(label, result, win)
+                self._append_result_section(label, result, win, options=options)
         else:
             self._show_action_error(win)
         self._set_result_actions_busy(win, False)
@@ -864,7 +907,7 @@ class ResultActionsMixin:
             return i18n.get("result.language_chinese") if code == "zh" else en_name
         return zh_name
 
-    def _append_result_section(self, label, addition, expected_win=None):
+    def _append_result_section(self, label, addition, expected_win=None, *, options=None):
         """Append a follow-up section (rewrite / retranslation) below the current
         result with a labelled divider, mirroring the code-explanation flow: the
         existing translation is preserved and the new output is added beneath it.
@@ -880,7 +923,7 @@ class ResultActionsMixin:
         divider = i18n.get("result.section_divider").format(label=label)
         document = getattr(win, "_document", None)
         if isinstance(document, ResultDocument):
-            document = document.append(label, addition or "", divider)
+            document = document.append(label, addition or "", divider, options=options)
             combined = document.raw
             self._prepare_result_content(win, combined, document)
         else:

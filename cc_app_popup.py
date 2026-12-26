@@ -658,6 +658,7 @@ class PopupMixin:
         # the resize handler; see _rounded_shell_v2 and _resize_hit).
         win._v2_resizable = True
         win._source_text = getattr(self, "_last_input", None)
+        win._translation_options = getattr(self, "_translation_options", None)
         win._summarized = getattr(self, "_result_summarized", False)
         win._original_length = getattr(self, "_original_length", None)
         win._reading_width = 0
@@ -779,8 +780,8 @@ class PopupMixin:
 
     @staticmethod
     def _popup_chrome_height(win):
-        badge = getattr(win, "_review_badge", None)
-        extra = badge.winfo_reqheight() if badge and badge.winfo_manager() else 0
+        badges = (getattr(win, "_review_badge", None), getattr(win, "_term_badge", None))
+        extra = sum(b.winfo_reqheight() for b in badges if b and b.winfo_manager())
         return win._bar.winfo_reqheight() + extra
 
     def _size_popup(self, win, message):

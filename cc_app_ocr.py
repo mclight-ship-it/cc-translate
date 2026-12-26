@@ -1,13 +1,4 @@
-"""cc_app_ocr — OCR / screenshot-translation methods for TranslatorApp.
-
-Mixed into TranslatorApp as OcrMixin. Pure mechanical extraction from
-translator.pyw: the 13 OCR methods (region selector overlay, screen capture,
-local Windows-OCR path, and the Claude Vision one-shot path). Method bodies are
-unchanged.
-
-Imports only leaf modules (cc_core / cc_warm / cc_ocr / i18n / stdlib), never
-translator, so there is no import cycle and no double module load.
-"""
+"""Region selection, screenshot translation and opt-in local text extraction."""
 
 import os
 import json
@@ -23,6 +14,7 @@ from typing import Tuple
 import i18n
 import cc_ocr
 import win32util
+from cc_app_extract import ExtractReview
 from cc_warm import CLAUDE_CMD
 from cc_core import (
     CFG, DATA_DIR, TRIGGER_POLL_MS, StreamSession,
@@ -109,13 +101,33 @@ class OcrMixin:
         if not self._ocr_selecting:
             self._open_region_selector()
 
-    def _open_region_selector(self, screen_image=None):
+    def _extract_from_menu(self):
+        """Tk-thread tray entry, independent of pause and the direct OCR engine."""
+        if not self._ocr_selecting:
+            self._open_region_selector(extract=True)
+
+    def _open_region_selector(self, screen_image=None, *, extract=False):
         """Full-screen overlay for click-drag region selection. Outside the
         selection is dimmed; the selected area stays at normal brightness so the
         user can verify exactly what will be captured. ESC or a right-click
         cancels; a drag smaller than 10x10 px cancels silently."""
         if self._ocr_selecting:
             return
+        if extract:
+            # Don't replace another dialog's grab (notably a range review).
+            modal = self.root.grab_current()
+            if modal is not None:
+                self._bring_to_front(modal.winfo_toplevel())
+                return
+        previous = getattr(self, "_ocr_review_win", None)
+        if extract and previous is not None:
+            if not previous.confirm_discard(reselect=True) or self._ocr_selecting:
+                return
+            # Keep the draft until a new region is actually accepted. Escape
+            # or a too-small selection will bring it back, edits intact.
+            previous.withdraw()
+            self.root.update_idletasks()
+        self._ocr_pending_capture = None
         vx, vy, vw, vh = self._virtual_screen_rect()
         v2on = self._v2_popup_on()
         supplied_image = screen_image is not None
@@ -134,7 +146,6 @@ class OcrMixin:
         overlay.withdraw()
         overlay.overrideredirect(True)
         overlay.attributes("-topmost", True)
-        overlay.title(i18n.get("tray.screenshot"))
         overlay.geometry(f"{vw}x{vh}+{vx}+{vy}")
         if source_image is not None and not supplied_image:
             overlay.update_idletasks()
@@ -202,15 +213,19 @@ class OcrMixin:
         left, _, right, _ = _region_monitor_bounds(virtual, monitor)
         hint_text = i18n.get("ocr.drag_select_hint" if source_image is not None
                              else "ocr.drag_only_hint")
+        compact = right - left < 520 * scale
+        instruction = hint_text
+        if compact:
+            instruction = i18n.get("extract.select_short" if source_image is not None
+                                   else "extract.drag_short")
         hint = canvas.create_text(
             0, 0, fill="#e6e9f0", tags="hint", justify="center",
-            font=("Microsoft YaHei UI", -round(14 * scale)),
+            font=("Microsoft YaHei UI", -round((12 if compact else 14) * scale)),
             width=max(1, right - left - round(36 * scale)), text=hint_text)
-        x0, y0, x1, y1 = canvas.bbox(hint)
         px, py = round(10 * scale), round(4 * scale)
-        hint_size = (x1 - x0 + 2 * px, y1 - y0 + 2 * py)
+        hint_size = (0, 0)
         shade = canvas.create_rectangle(
-            x0 - px, y0 - py, x1 + px, y1 + py, fill="#16171f",
+            0, 0, 0, 0, fill="#16171f",
             outline="#9682ff", tags="hint")
         canvas.tag_lower(shade, hint)
         overlay._ocr_hint_position = (0, 0)
@@ -219,7 +234,7 @@ class OcrMixin:
             position = _region_hint_position(
                 virtual, monitor, size=hint_size, selection=selection,
                 margin=round(8 * scale))
-            if position == overlay._ocr_hint_position:
+            if position is not None and position == overlay._ocr_hint_position:
                 return
             overlay._ocr_hint_position = position
             if position is None:
@@ -229,18 +244,49 @@ class OcrMixin:
             canvas.move("hint", position[0] - x, position[1] - y)
             canvas.itemconfigure("hint", state="normal")
 
-        move_hint()
         accessible_hint = tk.Label(
             overlay, text=hint_text, takefocus=0)
         accessible_hint.place(x=-10000, y=-10000)
         overlay._ocr_accessible_hint = accessible_hint
+        mode_hint = tk.Label(overlay, takefocus=0)
+        mode_hint.place(x=-10000, y=-10000)
+        overlay._ocr_mode_hint = mode_hint
 
         state = {
             "sx": 0, "sy": 0, "rect": None,
             "selection_photo": None, "selection_image": None,
             "click_anchor": None, "dragged": False,
+            "extract": extract, "started": False,
         }
         overlay._ocr_selection_state = state
+
+        def show_mode():
+            nonlocal hint_size
+            local = state["extract"]
+            overlay.title(i18n.get("extract.title" if local else "tray.screenshot"))
+            if state["started"]:
+                mode = i18n.get("extract.title" if local else "tray.screenshot_menu")
+            else:
+                mode = i18n.get("extract.local_hint" if local else "extract.direct_hint")
+            mode_hint.configure(text=mode)
+            canvas.itemconfigure(hint, text=f"{mode} · {instruction}", state="normal")
+            x0, y0, x1, y1 = canvas.bbox(hint)
+            canvas.coords(shade, x0 - px, y0 - py, x1 + px, y1 + py)
+            hint_size = (x1 - x0 + 2 * px, y1 - y0 + 2 * py)
+            move_hint()
+
+        def toggle_mode(_event):
+            if not state["started"]:
+                state["extract"] = not state["extract"]
+                show_mode()
+            return "break"
+
+        def lock_mode():
+            if not state["started"]:
+                state["started"] = True
+                show_mode()
+
+        show_mode()
         selection_items = []
         handles = []
         anchor_marker = []
@@ -299,6 +345,7 @@ class OcrMixin:
             return x0, y0, x1, y1
 
         def set_selection(x0, y0, x1, y1):
+            lock_mode()
             x0, y0, x1, y1 = normalized_box(x0, y0, x1, y1)
             move_hint((x0, y0, x1, y1))
             set_dim_hole(x0, y0, x1, y1)
@@ -343,20 +390,42 @@ class OcrMixin:
             return x0, y0, x1, y1
 
         def accept_selection(x0, y0, x1, y1):
+            if self._ocr_overlay is not overlay:
+                return
             x0, y0, x1, y1 = normalized_box(x0, y0, x1, y1)
             width, height = x1 - x0, y1 - y0
-            selected_image = (
-                source_image.crop((x0, y0, x1, y1))
-                if source_image is not None and width >= 10 and height >= 10
-                else None)
-            self._close_region_selector()
             if width < 10 or height < 10:
+                self._close_region_selector()
                 return
+            selected_image = (source_image.crop((x0, y0, x1, y1))
+                              if source_image is not None else None)
+            local = state["extract"]
+            self._close_region_selector(accepted=True)
             gx, gy = vx + x0, vy + y0
-            self.root.after(
-                0 if selected_image is not None else 120,
-                lambda: self._capture_and_translate(
-                    gx, gy, width, height, image=selected_image))
+            # The transparent selector needs time to repaint away. Never grab
+            # an older rectangle after another selection or cancellation.
+            token = self._ocr_pending_capture = object()
+            job = getattr(self, "_job_id", None)
+
+            def capture():
+                if self._ocr_pending_capture is not token:
+                    return
+                try:
+                    if local:
+                        if getattr(self, "_ocr_review_win", None) is not previous:
+                            return
+                        self._capture_and_extract(
+                            gx, gy, width, height, image=selected_image,
+                            confirmed=previous if extract else None)
+                    elif job == getattr(self, "_job_id", None):
+                        self._capture_and_translate(
+                            gx, gy, width, height, image=selected_image)
+                finally:
+                    if self._ocr_pending_capture is token:
+                        self._ocr_pending_capture = None
+                        self._resume_ocr_review(behind_result=not local)
+
+            self.root.after(0 if selected_image is not None else 120, capture)
 
         def set_anchor_marker(point):
             if not anchor_marker:
@@ -379,6 +448,7 @@ class OcrMixin:
                 canvas.tag_raise(item)
 
         def click_point(x, y):
+            lock_mode()
             x, y, _, _ = normalized_box(x, y, x, y)
             if state["click_anchor"] is None:
                 state["click_anchor"] = (x, y)
@@ -432,14 +502,26 @@ class OcrMixin:
                 set_anchor_marker(state["click_anchor"])
 
         def cancel(_e=None):
-            self._close_region_selector()
+            if self._ocr_overlay is overlay:
+                self._close_region_selector()
+            return "break"
+
+        def release_preview(event):
+            nonlocal source_image
+            if event.widget is overlay:
+                source_image = None
+                overlay._ocr_source_image = overlay._ocr_dim_photo = None
+                state["selection_photo"] = None
 
         canvas.bind("<Button-1>", on_down)
         canvas.bind("<B1-Motion>", on_drag)
         canvas.bind("<ButtonRelease-1>", on_up)
         canvas.bind("<Motion>", on_move)
         canvas.bind("<Button-3>", cancel)
+        overlay.bind("<Tab>", toggle_mode)
         overlay.bind("<Escape>", cancel)
+        overlay.bind("<Destroy>", release_preview, add="+")
+        overlay.protocol("WM_DELETE_WINDOW", cancel)
         overlay.deiconify()
         overlay.lift()
         try:
@@ -448,7 +530,8 @@ class OcrMixin:
             pass
         overlay.focus_force()
 
-    def _close_region_selector(self):
+    def _close_region_selector(self, *, accepted=False):
+        self._ocr_pending_capture = None
         self._ocr_selecting = False
         ov = getattr(self, "_ocr_overlay", None)
         self._ocr_overlay = None
@@ -461,12 +544,42 @@ class OcrMixin:
                 ov.destroy()
             except Exception:
                 pass
+        if not accepted:
+            self._resume_ocr_review()
+
+    def _resume_ocr_review(self, *, behind_result=False):
+        review = getattr(self, "_ocr_review_win", None)
+        if review is not None and review.state() == "withdrawn":
+            if behind_result and getattr(self, "popup", None) is not None:
+                review.deiconify()
+                review.lower(self.popup)
+            else:
+                self._bring_to_front(review)
+
+    def _capture_and_extract(self, x, y, w, h, image=None, *, confirmed=None):
+        """A local draft is not a translation job and never owns self.popup."""
+        previous = getattr(self, "_ocr_review_win", None)
+        token = getattr(self, "_ocr_pending_capture", None)
+        if image is None:
+            self.root.update_idletasks()
+            image = cc_ocr.grab_region(x, y, w, h)
+        if previous is not None:
+            # Tab may have switched a direct overlay to extraction. Freeze the
+            # selected pixels *before* opening a potentially long-lived dialog.
+            if previous is not confirmed and not previous.confirm_discard(reselect=True):
+                return
+            if token is not getattr(self, "_ocr_pending_capture", None):
+                return
+            previous.destroy()
+        ExtractReview(self, image)
 
     def _reset_ocr_source(self):
         self._last_input = None
         self._result_summarized = False
         self._result_direction = "auto"
         self._last_origin = "ocr"
+        self._last_proofread = False
+        self._translation_options = None
         self._last_class = "ocr"
         self._last_dictionary_local = False
         self._last_local_dictionary_result = None

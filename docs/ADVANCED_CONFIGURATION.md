@@ -5,7 +5,7 @@
 This guide covers manual installation, provider authentication, custom Codex
 providers, the translation security boundary, optional dependencies, and the
 offline dictionary. Most users only need the
-[one-command installer](../README.md#install-in-one-command).
+[one-command installer](../README.md#quick-install-recommended).
 
 ## System and provider requirements
 
@@ -150,11 +150,19 @@ user's normal interactive Codex or Claude installation.
 enhancements degrade safely when unavailable:
 
 - Pygments: syntax coloring for code blocks
-- winsdk: offline Windows OCR for screenshot translation
+- winsdk: Windows OCR for **Extract text** and local screenshot translation
 - comtypes: cross-process selected-text detection
 
-The vision-model screenshot path remains available without local OCR. Core
-translation remains available without Pygments or comtypes.
+**Extract text** needs an installed Windows OCR language pack. It never falls
+back to sending the screenshot to a model. You can still use a vision model
+for direct screenshot translation without local OCR. Core translation remains
+available without Pygments or comtypes.
+
+**Personal glossary** stores English → Chinese and Chinese → English entries
+separately in `%APPDATA%\CC Translate\glossary.json`. English matches are
+case-sensitive and use whole words. Longer phrases at the same position take
+priority. Click **Glossary** on a result to review the terms supplied to the
+model or translate once without them.
 
 ## Offline dictionary data
 

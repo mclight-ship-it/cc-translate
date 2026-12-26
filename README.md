@@ -9,7 +9,7 @@
 | Platform | Installation | Updates |
 | --- | --- | --- |
 | **macOS 14+, Apple Silicon (M1 or later)** | [Mac release downloads](https://github.com/mclight-ship-it/cc-translate/releases/latest) · [Mac installation and usage guide](docs/MACOS.md) | In-app **Check for Updates** using signed Sparkle update archives |
-| **Windows** | Use the installation instructions below | Existing Git-based in-app updater |
+| **Windows** | [Quick install](#quick-install-recommended) · [Manual steps](#install-manual-steps) | **Settings → Check for updates** or nightly auto-update via Git |
 
 The Mac app has a native translation workspace, selection translation with
 double-tap **Command+C**, screenshot translation, a local dictionary, history,
@@ -24,7 +24,7 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/popup-translate.png" alt="Selected text with CC Translate popup" width="760"><br>
+  <img src="docs/screenshots/popup-translate.png" alt="Selected text and its translation with one glossary match for workflow" width="760"><br>
   <sub><b>Select text, then double-tap Ctrl+C</b> — the translation appears next to the selection</sub>
 </p>
 
@@ -51,8 +51,8 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 </tr>
 <tr>
 <td width="50%" valign="top" align="center">
-  <img src="docs/screenshots/screenshot-ocr.png" alt="Screenshot translation region select" width="420"><br>
-  <sub><b>Screenshot translation</b>: press <code>Win+Shift+C</code> to drag-select any screen region and translate the text in it (vision model or offline local OCR)</sub>
+  <img src="docs/screenshots/screenshot-ocr.png" alt="Checking a meeting time in the extracted text against the screenshot" width="420"><br>
+  <sub><b>Screenshot translation</b>: press <code>Win+Shift+C</code> and select a region to translate, or press <code>Tab</code> before selecting to review the text first</sub>
 </td>
 <td width="50%" valign="top" align="center">
   <img src="docs/screenshots/history.png" alt="Translation history" width="420"><br>
@@ -66,6 +66,7 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 - **Double-tap Ctrl+C** to translate the clipboard/selected text, shown in a popup near the mouse
 - **Claude / OpenAI GPT switching**: choose a model service in Settings. Claude keeps its existing warm pool and streaming path; GPT follows your local Codex CLI configuration and authentication.
 - **Screenshot translation**: press `Win+Shift+C` and drag, or click two opposite corners when prompted. The hint moves out of the selection. `Esc` cancels. Choose a vision model or offline local OCR.
+- **Extract text**: press `Tab` before selecting a region, or choose **Extract text** from the tray. Check the local OCR result against the image and edit it before copying. If you choose **Translate**, only the text goes to the model.
 - **Quick input translation**: with nothing selected, double-tap `Ctrl+C`. The input grows as you type or paste multiple lines. Use `Shift+Enter` for a new line and `Enter` or `Ctrl+Enter` to translate.
 - **Long input**: if a selection, quick entry, or local OCR result exceeds Max Chars (5,000 by default), review and edit the full text before sending. **Show cutoff** takes you to the highlighted text that won't be sent. Edit down to the limit or explicitly translate just the first part. The popup and history detail mark partial translations; the omitted tail is not saved to history.
 - **Code-explanation mode**: local classification distinguishes code, mixed content, and prose before any model call—covering Python, JSON, YAML, and common config structures without an extra AI request. Code is explained instead of force-translated; mixed prose + code is translated while code stays verbatim, and ordinary forms, dates, paths, or sentences containing `foo()` remain text.
@@ -76,6 +77,7 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 - **Multiple target languages**: auto-detect CN↔EN, or fix the target to Chinese/English/Japanese/Korean/French/German/Spanish
 - **Copy sections**: one result still takes one click. Copy the summary, main translation or any appended version separately, or choose **Copy all**. Right-click or press `Shift+F10` to copy a paragraph; `Ctrl+C` still copies a selection. Only known summary boundaries and app-created versions are split. Recall retains the appended versions; history shows only what was saved.
 - **Compare with source**: on a regular translation, choose `…` → **Compare with source**. Both bilingual copy actions pair the original with the main translation. Use **Copy source + all results** in `…` to include appended versions. Panes stack on narrow screens. `Esc` collapses the view. Screenshots without source text have no comparison action.
+- **Personal glossary**: for English–Chinese translations, right-click a selected phrase in the main translation or either comparison pane and choose **Add to glossary**. Set a preferred translation (e.g. `workflow` → `工作流`) or keep a product name as written. The glossary stays on your PC; only matching entries go to the model.
 - **Review values**: local checks on completed English–Chinese translations flag clear differences in numbers, amounts, percentages, times, common units and placeholders. Click **Review** to locate each difference, ignore it for this result or restore the hints. Checks never change the text, block copying or make model calls. They exclude summaries, appended versions and omitted input. Ambiguous formats and conversions may be skipped. No hint is not a guarantee of accuracy.
 - **Word in context**: double-click or select an English word in the source pane and click **Look up** or press `Enter`. Lookup ignores surrounding punctuation without changing the sentence or the text selected for copying. Pick another word directly, or click **Close lookup** or press `Esc` to return to both comparison panes.
   - This first step uses the enabled local dictionary and does not start AI supplementation. Only **Explain in context** sends the displayed sentence and word position to the configured model for an explanation in Chinese. Select a sentence manually if the boundaries are unclear. This feature does not fetch nearby text from the original application or save explanations in history or the regular dictionary supplement cache.
@@ -91,7 +93,7 @@ A select-and-translate app focused on **high-quality translation**: **double-tap
 - **Windows taskbar and Alt+Tab**: windows use the blue CC smile from the launcher, sized for the current display scale. The notification-area icon still follows the taskbar theme.
 - **Cancel and close**: click × or press `Esc` to cancel while waiting. Switching windows only dismisses the loading hint. Closing the result window cancels the active translation; late stream callbacks cannot reopen it.
 - **Themes**: follow system / light / dark. Window titles and primary buttons use the original CC blue–violet–pink gradient.
-- **System tray**: left-click runs a configurable action (default settings; also history / screenshot / quick translate); right-click for quick translate / screenshot translate / history / check for updates / pause / quit
+- **System tray**: left-click opens Settings by default, or you can set it to show the last result. Right-click to open History, manage your glossary or pause translation.
 - **Self-update**: the app itself is a `git clone` deployment, so it can check GitHub and update — via a manual "Check for updates" or a nightly auto-update
 - Optional launch on startup
 
@@ -266,7 +268,7 @@ codex login status
 pip install pynput pyperclip pystray Pillow
 # Optional enhancements (each feature auto-degrades/turns off if missing; core translation is unaffected):
 pip install Pygments   # code-block syntax highlighting (falls back to monochrome code style when missing)
-pip install winsdk     # offline local OCR engine (the vision model still works without it)
+pip install winsdk     # required for Extract text and local OCR; optional for vision-based translation
 pip install comtypes   # smart selection detection, avoids mistranslating a whole input box when nothing is selected (incl. cross-process apps like VS Code)
 # Or install everything at once (equivalent to all packages above): pip install -r requirements.txt
 

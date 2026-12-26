@@ -4,7 +4,7 @@
 
 本文集中说明手动安装、provider 认证、自定义 Codex provider、翻译安全边界、
 可选依赖和离线词典。多数用户只需使用
-[一条命令安装](../README.zh.md#一条命令安装)。
+[一条命令安装](../README.zh.md#快速安装推荐)。
 
 ## 系统与 Provider 要求
 
@@ -133,11 +133,15 @@ setx CC_TRANSLATE_CODEX_HOME "$env:APPDATA\CC Translate\codex-provider"
 `requirements.txt` 安装应用常规依赖。以下增强缺失时会安全降级：
 
 - Pygments：代码块语法着色
-- winsdk：截图翻译的 Windows 离线 OCR
+- winsdk：截图取字和截图翻译用的 Windows 本地 OCR
 - comtypes：跨进程选中文字检测
 
-没有本地 OCR 时仍可使用视觉模型截图翻译；缺少 Pygments 或 comtypes 也不影响
-核心翻译。
+「截图取字」需要已安装的 Windows OCR 语言包。识别不可用时不会自动把截图发给模型。
+没有本地 OCR 时仍可用视觉模型直接截图翻译；缺少 Pygments 或 comtypes 也不影响核心翻译。
+
+「个人术语表」保存在 `%APPDATA%\CC Translate\glossary.json`，英译中和中译英分别设置。
+英文按完整单词匹配，区分大小写；同一位置优先匹配较长的词组。
+点译文下方的「参考术语」可以查看本次提供给模型的词条，也可以选「本次忽略并重译」。
 
 ## 离线词典数据
 

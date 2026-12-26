@@ -25,6 +25,7 @@ import i18n
 from cc_rich import INSTANT_RESULT_MARKER, readable_segments
 from cc_app_sections import bind_copy_menu, clear_sections, render_document
 from cc_result_content import ResultDocument
+from cc_text_options import PROOFREAD_SUFFIX
 from cc_summary import SUMMARY_MIN_CHARS, is_summarizable_prose
 from cc_core import CFG, POPUP_CORNER_RADIUS, V2_CORNER_RADIUS
 
@@ -858,9 +859,11 @@ class HistoryMixin:
                 set_status(i18n.get("history.no_source"), theme["status_err"])
                 return
             origin = "ocr" if _tr.history_entry_kind(entry) == "ocr" else "text"
+            proofread = origin == "ocr" and (entry.get("sig") or "").endswith(PROOFREAD_SUFFIX)
             win.destroy()
             self._show_loading(src, origin=origin, use_cache=False,
-                               original_length=entry.get("original_length"))
+                               original_length=entry.get("original_length"),
+                               **({"proofread": True} if proofread else {}))
 
         min_w = ccv2.scaled(58, scale) if (v2 and ccv2 is not None) else 0
 
@@ -913,7 +916,7 @@ class HistoryMixin:
             copy_btn = hist_btn(i18n.get("history.copy_result"), copy_output)
             copy_btn.pack(side="right", pady=(4, 8))
             detail._copy_sections = True
-            bind_copy_menu(detail, copy_text)
+            bind_copy_menu(self, detail, copy_text)
             more_btn = hist_btn(i18n.get("history.more"), show_more)
             more_btn.pack(side="right", padx=(0, btn_gap), pady=(4, 8))
             win._history_list = hlist

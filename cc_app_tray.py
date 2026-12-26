@@ -79,6 +79,13 @@ class TrayMixin:
         def on_ocr(icon, item):
             self.root.after(0, self._ocr_from_menu)
 
+        def on_extract(icon, item):
+            self.root.after(0, self._extract_from_menu)
+
+        def on_glossary(icon, item):
+            from cc_app_glossary import open_glossary
+            self.root.after(0, open_glossary, self)
+
         def on_toggle_pause(icon, item):
             self.paused = not self.paused
             icon.update_menu()
@@ -112,9 +119,11 @@ class TrayMixin:
                 i18n.get("tray.recall_result"), on_recall,
                 enabled=lambda item: self.has_recallable_result()),
             pystray.MenuItem(i18n.get("tray.history"), on_history),
+            pystray.MenuItem(i18n.get("glossary.title"), on_glossary),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(i18n.get("tray.quick_input"), on_quick_input),
             pystray.MenuItem(i18n.get("tray.screenshot_menu"), on_ocr),
+            pystray.MenuItem(i18n.get("extract.title"), on_extract),
             pystray.MenuItem(
                 lambda item: i18n.get("tray.resume") if self.paused else i18n.get("tray.pause"),
                 on_toggle_pause),

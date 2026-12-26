@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 
 from cc_rich import iter_rich_segments
 from cc_summary import SUMMARY_HEADINGS
+from cc_text_options import TextOptions
 
 
 Segment = Tuple[str, Optional[str]]
@@ -33,6 +34,7 @@ class ResultBlock:
     role: str
     title: str
     parts: Tuple[Segment, ...]
+    options: Optional[TextOptions] = None
 
     @property
     def text(self):
@@ -113,8 +115,8 @@ class ResultDocument:
         role = "unstructured" if summarized else "translation"
         return cls(raw, (ResultBlock(role, "", parts),))
 
-    def append(self, title, addition, divider):
+    def append(self, title, addition, divider, *, options=None):
         # An appended response is one version, even when it contains headings
         # identical to those of previous versions. Never re-parse the joined card.
-        block = ResultBlock("version", title, _segments(addition))
+        block = ResultBlock("version", title, _segments(addition), options)
         return ResultDocument(self.raw + divider + addition, (*self.blocks, block))
